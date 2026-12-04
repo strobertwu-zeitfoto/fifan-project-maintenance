@@ -10,7 +10,8 @@ import stat
 from pathlib import Path
 
 from . import changes as c
-from .project import strict_json
+from .inventory import excluded
+from .project import relative_parts, strict_json
 
 MAX_RECORDS = 1000
 MAX_TOTAL = 64 * 1024 * 1024
@@ -166,6 +167,41 @@ class _View:
     """Read only fingerprints, then simulate reverse transitions in memory."""
     def __init__(self, root, config):
         self.root, self.config, self.values, self.identities = root, config, {}, {}
+        self.restored_children = {}
+
+    def set_file(self, rel, value):
+        self.values[rel] = value
+        parent, _, name = rel.rpartition('/')
+        present = self.restored_children.setdefault(parent, set())
+        if value is None:
+            present.discard(name)
+        else:
+            present.add(name)
+
+    def cleanup_directory(self, directory, namespace_paths):
+        rel = directory['path']
+        if c._missing(self.root, rel):
+            return False
+        with c._parent(self.root, rel) as (parent_fd, name):
+            st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            owner = directory['device'], directory['inode']
+            if not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != owner:
+                raise ValueError('session created directory ownership changed')
+            # Inspect children only where releasing the directory could affect
+            # a file or a move's required parent later in reverse simulation.
+            if rel in namespace_paths or any(str(p) in namespace_paths for p in Path(rel).parents):
+                fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
+                try:
+                    st = os.fstat(fd)
+                    if (st.st_dev, st.st_ino) != owner:
+                        raise ValueError('session created directory ownership changed')
+                    with os.scandir(fd) as entries:
+                        if not self.restored_children.get(rel) and all(
+                                self.values.get(rel + '/' + entry.name, True) is None for entry in entries):
+                            self.set_file(rel, None)
+                finally:
+                    os.close(fd)
+        return True
 
     def get(self, rel):
         if rel not in self.values:
@@ -214,6 +250,11 @@ def _simulate(root, records, config, *, terminal=False):
     for record in records:
         for rel, value in _effects(record)[0].items():
             baseline.setdefault(rel, value)
+    namespace_paths = set(baseline)
+    for record in records:
+        for op in record['plan']['operations']:
+            if c._kind(op) == 'move':
+                namespace_paths.update(str(p) for p in Path(op['path']).parents if p != Path('.'))
     for number in reversed(range(len(records))):
         record = records[number]
         ops = record['plan']['operations']
@@ -244,14 +285,6 @@ def _simulate(root, records, config, *, terminal=False):
         for owner in record.get('created_files', []):
             # Temporary ownership is checked on the actual disk, never fabricated.
             c._check_owned_temp(root, owner, ops[owner['index']], config)
-        retained_dirs = []
-        for directory in record['created_dirs']:
-            if not c._missing(root, directory['path']):
-                with c._parent(root, directory['path']) as (fd, name):
-                    st = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                    if not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != (directory['device'], directory['inode']):
-                        raise ValueError('session created directory ownership changed')
-                retained_dirs.append(directory['path'])
         changes = []
         for i in reversed(eligible):
             if i in record['restored']:
@@ -260,7 +293,13 @@ def _simulate(root, records, config, *, terminal=False):
             kind = c._kind(op)
             if states[i] in ('after', 'linked'):
                 if kind != 'snapshot':
-                    view.values[op['path']] = op['before_sha256'], op['mode']
+                    if kind == 'move' and states[i] == 'after':
+                        # _move links into an existing parent; it never creates one.
+                        if any(str(p) in view.values for p in Path(op['path']).parents):
+                            raise ValueError('session move source parent is unavailable')
+                        with c._parent(root, op['path']):
+                            pass
+                    view.set_file(op['path'], (op['before_sha256'], op['mode']))
                     if kind == 'move':
                         # Recovery moves the observed file back without changing
                         # its inode. Never substitute the older journal's owner:
@@ -274,16 +313,25 @@ def _simulate(root, records, config, *, terminal=False):
                         # cannot be predicted by a read-only simulation.
                         view.identities.pop(op['path'], None)
                 if kind != 'replace':
-                    view.values[op['destination']] = None
+                    view.set_file(op['destination'], None)
                     view.identities.pop(op['destination'], None)
             changes.append({'operation': i, 'path': op['path'], 'kind': kind,
                             'destination': op.get('destination'), 'observed': states[i],
                             'expected_sha256': op['before_sha256'] if kind != 'snapshot' else None})
+        for owner in record.get('created_files', []):
+            view.set_file(owner['temp'], None)
+        retained_dirs = [directory['path'] for directory in reversed(record['created_dirs'])
+                         if view.cleanup_directory(directory, namespace_paths)]
+        retained_dirs.reverse()
         steps.append({'journal': number, 'path': record['journal_path'],
                       'status': 'skip_recovered' if record['status'] == 'recovered' else 'recover',
                       'operations': changes, 'owned_directories_cleanup_if_empty': retained_dirs,
                       'owned_temporary_copies': [o['temp'] for o in record.get('created_files', [])]})
     for rel, value in baseline.items():
+        # A verified original file precludes descendants, including on reruns
+        # where walking through that regular file would correctly return ENOTDIR.
+        if value is None and any(baseline.get(str(p)) is not None for p in Path(rel).parents):
+            continue
         if view.get(rel) != value:
             raise ValueError('session baseline/current state drift')
     return steps
@@ -337,11 +385,46 @@ def report(root, config, session_path):
                 'final_constraints': final, 'semantic_acceptance': 'Unknown'}
 
 
-def recover(root, config, session_path, recovery_plan):
+def cli_recovery_plan(preview):
+    # Project paths are data. Keeping them in values lets the ordinary display
+    # redactor mask credentials without corrupting indices or exposing dict keys.
+    return {**preview, 'schema_version': 2,
+            'final_constraints': [{'path': path, 'journal': index}
+                                  for path, index in preview['final_constraints'].items()]}
+
+
+def check_session_output(root, output, refs, recovery_plan_path=None):
+    if output is None:
+        return
+    destination = _external(root, Path(output).expanduser())
+    inputs = [refs['path']]
+    for group in ('journals', 'reports', 'profiles'):
+        inputs.extend(ref['path'] for ref in refs[group])
+    if recovery_plan_path is not None:
+        inputs.append(str(Path(recovery_plan_path).expanduser().absolute()))
+    key = c.protection_key(str(destination))
+    try:
+        existing = destination.stat()
+    except FileNotFoundError:
+        existing = None
+    for source in inputs:
+        if key == c.protection_key(source) or (existing is not None and os.path.samestat(existing, os.stat(source))):
+            from .diagnostics import DiagnosticError
+            raise DiagnosticError('OUTPUT_INPUT_CONFLICT', 'session output would replace bound input material')
+
+
+def recover(root, config, session_path, recovery_plan, *, output=None, recovery_plan_path=None):
     root = c._root(root)
     with c._project_lock(root):
         current = _preview(root, config, session_path)
-        if not isinstance(recovery_plan, dict) or recovery_plan != current:
+        check_session_output(root, output, current['references'], recovery_plan_path)
+        expected = current
+        if isinstance(recovery_plan, dict) and recovery_plan.get('schema_version') == 2:
+            from .reading import _redact
+            expected = _redact(cli_recovery_plan(current))
+        # Compare the complete typed JSON, including the original fingerprint
+        # which binds details hidden from the exported view. v1 requires an exact plan.
+        if not isinstance(recovery_plan, dict) or c._digest(recovery_plan) != c._digest(expected):
             raise ValueError('session recovery preview changed; preview again')
         restored = []
         for step in current['steps']:
@@ -409,26 +492,26 @@ def _report_files(report, config):
     scope = report.get('scope')
     sources = scope.get('sources') if isinstance(scope, dict) else None
     observed = report.get('files')
-    known = False
-    selected = set()
+    declared = None
     if isinstance(sources, list) and all(isinstance(p, str) for p in sources):
-        selected.update(sources)
-        known = True
+        declared = set(sources)
+    indexed = None
     if isinstance(observed, dict):
-        selected.update(observed)
-        known = True
+        indexed = set(observed)
     elif isinstance(observed, list):
+        indexed = set()
         for item in observed:
             if isinstance(item, str):
-                selected.add(item)
+                indexed.add(item)
             elif isinstance(item, dict) and isinstance(item.get('path'), str):
-                selected.add(item['path'])
+                indexed.add(item['path'])
             else:
                 raise ValueError('invalid report file scope')
-        known = True
     files = []
-    for path in sorted(selected):
-        c._relative(path, config)
+    for path in sorted((declared or set()) | (indexed or set())):
+        relative_parts(path)
+        if excluded(path, config):
+            raise ValueError('protected report file path')
         metadata = observed.get(path, {}) if isinstance(observed, dict) else {}
         if not isinstance(metadata, dict):
             metadata = {}
@@ -442,9 +525,34 @@ def _report_files(report, config):
                       'before_sha256': None, 'after_sha256': None,
                       'before_bytes': None, 'after_bytes': None, 'byte_delta': None,
                       'checked_sha256': sha, 'checked_bytes': size,
-                      'treatment': 'check_only', 'applied_rewrite': False,
+                      'declared': None if declared is None else path in declared,
+                      'inventoried': None if indexed is None else path in indexed,
+                      'treatment': 'check_only' if indexed is not None and path in indexed else 'declared_only',
+                      'applied_rewrite': False,
                       'current_state': {'status': 'Unknown', 'sha256': None, 'bytes': None}})
-    return (files if known else None), 'Known' if known else 'Unknown'
+    known = declared is not None or indexed is not None
+    counts = {'declared_source_count': len(declared) if declared is not None else None,
+              'inventoried_file_count': len(indexed) if indexed is not None else None,
+              'declared_not_inventoried_count': len(declared - indexed) if declared is not None and indexed is not None else None}
+    # Compact reports may omit the per-path index. Preserve their aggregate evidence
+    # without treating any individual declared path as observed.
+    coverage = report.get('file_coverage')
+    if isinstance(coverage, dict):
+        count = coverage.get('inventoried_file_count')
+        if indexed is None and type(count) is int and count >= 0:
+            counts['inventoried_file_count'] = count
+        skipped = coverage.get('skipped_counts')
+        if isinstance(skipped, dict):
+            known_reasons = {'excluded_directory', 'historical_directory', 'excluded_file', 'historical_file',
+                             'outside_include', 'outside_include_directory', 'directory_unreadable', 'metadata_error',
+                             'max_files', 'max_seconds', 'max_file_bytes', 'max_total_bytes', 'body_read_error',
+                             'symlink_directory', 'nonregular_file', 'finding_generation_limit', 'candidate_removed'}
+            known_reasons.update('candidate_' + reason for reason in
+                                 ('outside_sources', 'excluded_file', 'historical_file', 'outside_include',
+                                  'excluded_directory', 'historical_directory'))
+            counts['skipped_counts'] = {reason: n for reason, n in skipped.items()
+                                        if reason in known_reasons and type(n) is int and n >= 0}
+    return (files if known else None), 'Known' if known else 'Unknown', counts
 
 
 def _is_directory_material(data):
@@ -647,7 +755,7 @@ def history(root, config, records_dirs, *, max_files=MAX_RECORDS, max_bytes=MAX_
                                 item['source_scope'] = 'Known'
                                 item.update(kind='plan', status='preview_only', applied_rewrite=False)
                             elif data.get('schema_version') == 1 and 'checks' in data:
-                                item['files'], item['source_scope'] = _report_files(data, config)
+                                item['files'], item['source_scope'], item['file_coverage'] = _report_files(data, config)
                                 item.update(kind='report', status='check_only', applied_rewrite=False)
                             else:
                                 skipped += 1

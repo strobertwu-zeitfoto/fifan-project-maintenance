@@ -85,6 +85,11 @@ class FileRecord:
     kind: str = "file"
 
 
+def overlay_content_size(encoded: str) -> int:
+    # engine.run serializes candidate bytes as standard padded base64.
+    return len(encoded) // 4 * 3 - encoded[-2:].count('=')
+
+
 @dataclass
 class Context:
     root: Path
@@ -170,9 +175,9 @@ class Context:
             import base64
             if overlay[rel] is None:
                 raise FileNotFoundError(rel)
-            data = base64.b64decode(overlay[rel], validate=True)
-            if len(data) > min(self.config["max_file_bytes"], remaining):
+            if overlay_content_size(overlay[rel]) > min(self.config["max_file_bytes"], remaining):
                 raise ValueError("overlay exceeds read budget")
+            data = base64.b64decode(overlay[rel], validate=True)
         else:
             data = read_bytes(self.root, rel, min(self.config["max_file_bytes"], remaining))
         self._read_total += len(data)

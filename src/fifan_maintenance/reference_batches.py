@@ -7,7 +7,7 @@ Mutation paths always create their own scan rather than consume these receipts.
 from __future__ import annotations
 
 import hashlib
-from copy import deepcopy
+from copy import copy, deepcopy
 import time
 from pathlib import Path
 
@@ -35,10 +35,14 @@ def _engine():
                                    'adapters/markdown.py', 'jsonc_edit.py', 'selection.py') if (base / name).is_file()})
 
 
-def _inventory(reader, roots):
+def _inventory(reader, roots, *, max_entries=None):
     from .directory_census import _Walk
-    dc.validate_profile_root(reader.profile)
-    walk = _Walk(reader.profile)
+    profile = reader.profile
+    dc.validate_profile_root(profile)
+    if max_entries is not None:
+        profile = copy(profile)
+        profile.budgets = {**profile.budgets, 'max_entries': max_entries}
+    walk = _Walk(profile)
     entries, infos, keys = [], {}, {}
     inventory_bytes = 0
     for path, info in walk.walk(roots):
@@ -60,6 +64,8 @@ def _inventory(reader, roots):
     if not roots:
         walk.gap('.', 'REFERENCE_SCOPE_EMPTY')
     if not walk.complete:
+        if max_entries is not None and any(gap['reason_code'] == 'BUDGET_EXHAUSTED' for gap in walk.gaps):
+            raise dc.DirectoryError('BUDGET_EXHAUSTED', 'final reference inventory exhausted its remaining budget')
         raise dc.DirectoryError('REFERENCE_COVERAGE_INCOMPLETE', 'reference inventory is incomplete')
     return sorted(entries, key=lambda x: x['path']), infos, walk
 
@@ -87,11 +93,20 @@ def _partition(profile, entries, options):
     return groups
 
 
+def _check_metadata_budget(profile, entries, initial_work, *, final_work=None):
+    remaining = profile.budgets['max_entries'] - initial_work - len(entries) * 2
+    # An unchanged namespace requires the same work for the final inventory.
+    if (initial_work if final_work is None else final_work) > remaining:
+        raise dc.DirectoryError('BUDGET_EXHAUSTED', 'aggregate reference metadata work exhausted')
+    return remaining
+
+
 def estimate(reader, roots):
     """Metadata-only preflight, before any reference body is read."""
     started = time.monotonic()
     options = validate_options(reader.profile.data.get('reference_batching'))
-    entries, _, _ = _inventory(reader, roots)
+    entries, _, walk = _inventory(reader, roots)
+    _check_metadata_budget(reader.profile, entries, walk.work_entries)
     groups = _partition(reader.profile, entries, options)
     return dc.seal({'schema_version': 1, 'kind': 'reference-estimate', 'status': 'Passed',
                     'project_root': str(reader.profile.root), 'profile_sha256': reader.profile.sha256,
@@ -117,6 +132,7 @@ def advance(reader, roots, *, resume=None, expected_fingerprint=None, max_batche
     if max_batches is not None and (type(max_batches) is not int or not 1 <= max_batches <= options['max_batches']):
         raise dc.DirectoryError('INVALID_INPUT', 'invalid batch advance count')
     entries, infos, walk = _inventory(reader, roots)
+    final_inventory_budget = _check_metadata_budget(reader.profile, entries, walk.work_entries)
     groups = _partition(reader.profile, entries, options)
     inventory_seconds = time.monotonic() - started
     binding = {'root': str(reader.profile.root), 'root_identity': list(reader.profile._root_identity),
@@ -196,12 +212,11 @@ def advance(reader, roots, *, resume=None, expected_fingerprint=None, max_batche
     # Re-enumerate the namespace, detecting files added while parsing, state
     # changes, aliases and protected/special paths before claiming completion.
     final_started = time.monotonic()
-    final_entries, _, final_walk = _inventory(reader, roots)
+    final_entries, _, final_walk = _inventory(reader, roots, max_entries=final_inventory_budget)
     check_total()
     if final_entries != entries:
         raise dc.DirectoryError('SOURCE_CHANGED')
-    if walk.work_entries + final_walk.work_entries + len(entries) * 2 > reader.profile.budgets['max_entries']:
-        raise dc.DirectoryError('BUDGET_EXHAUSTED', 'aggregate reference metadata work exhausted')
+    _check_metadata_budget(reader.profile, entries, walk.work_entries, final_work=final_walk.work_entries)
     complete = len(chunks) == len(groups)
     result = dc.seal({'schema_version': 1, 'kind': 'reference-session', 'binding': binding,
                       'status': 'Passed' if complete else 'Partial', 'complete': complete,

@@ -165,6 +165,30 @@ def test_future_archive_anchor_uses_authorized_candidate_payload(fixture, anchor
     assert result['status'] == expected, result['navigation']
 
 
+@pytest.mark.parametrize('base_href,target,status,reason', [
+    ('../archive/history/closed/', 'report.md#report', 'Preview', None),
+    ('../archive/history/closed/report.md', '', 'Preview', None),
+    ('../archive/history/closed/missing.md', '', 'Blocked', 'FINAL_TARGET_MISSING'),
+    ('../archive/history/closed/', 'report.md/', 'Blocked', 'FINAL_TARGET_MISSING'),
+    ('https://example.invalid/', 'report.md', 'Unknown', 'HTML_BASE_UNKNOWN'),
+])
+def test_joint_html_base_and_file_directory_intent(fixture, base_href, target, status, reason):
+    profile, plan, request, archive, records = fixture
+    (profile.root / 'routing.html').write_text(f"<base href={base_href}><a href='{target}'>report</a>")
+    data = copy.deepcopy(profile.data)
+    data['reference_sources'].append({'path': 'routing.html', 'role': 'current'})
+    profile = dc.load_profile(profile.root, profile.config, data)
+    result = joint.preview(profile, plan, request, archive, records)
+    assert result['status'] == status, result
+    navigation = result['navigation']
+    if reason is None:
+        assert any(item['path'] == 'routing.html' and item['mapped_target'] == 'runs/closed/report.md'
+                   for item in navigation['targets'])
+    else:
+        assert any(item['path'] == 'routing.html' and item['reason_code'] == reason
+                   for item in navigation['issues'])
+
+
 def test_candidate_bytes_are_charged_against_reference_budget(fixture):
     profile, plan, request, archive, records = fixture
     data = copy.deepcopy(profile.data)

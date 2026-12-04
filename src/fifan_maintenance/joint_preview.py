@@ -9,11 +9,11 @@ import hashlib
 import posixpath
 import stat
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote
 
 from . import changes, directory_archive as archive, directory_common as dc
 from . import directory_census as census
-from .adapters.markdown import parse
+from .adapters.markdown import UnsupportedHTMLBase, parse
 
 FORMAT = 'fifan-joint-preview'
 
@@ -57,12 +57,11 @@ def _navigation(profile, overlay, request, fingerprints):
             budget.charge_bytes(len(raw))
         if path in expected and _sha(raw) != expected[path]:
             raise dc.DirectoryError('SOURCE_CHANGED')
-        cache[path] = parse(raw.decode('utf-8'))
+        cache[path] = parse(raw.decode('utf-8'), html_document=path.lower().endswith(('.html', '.htm')))
         return cache[path]
 
-    def target_location(source, token):
+    def target_location(source, url):
         # Normalize text only. All actual IO uses no-follow descriptor helpers.
-        url = urlsplit(token)
         if url.scheme in ('http', 'https', 'mailto', 'tel', 'ftp') or url.netloc:
             raise dc.DirectoryError('EXTERNAL_TARGET_NOT_CHECKED')
         if url.scheme not in ('', 'file') or url.query:
@@ -70,6 +69,7 @@ def _navigation(profile, overlay, request, fingerprints):
         decoded = unquote(url.path)
         if '\x00' in decoded or '\\' in decoded:
             raise dc.DirectoryError('TARGET_SEMANTICS_UNKNOWN')
+        requires_directory = decoded.endswith('/') or decoded.rsplit('/', 1)[-1] in ('.', '..')
         absolute = Path(posixpath.normpath(decoded if decoded.startswith('/') else
                         str(profile.root / posixpath.dirname(source)) + '/' + decoded)) if decoded else profile.root / source
         for batch in request['batches']:
@@ -77,7 +77,7 @@ def _navigation(profile, overlay, request, fingerprints):
             if absolute == dest or dest in absolute.parents:
                 suffix = absolute.relative_to(dest).as_posix()
                 mapped = batch['source'] + ('' if suffix == '.' else '/' + suffix)
-                return mapped, unquote(url.fragment), True
+                return mapped, unquote(url.fragment), True, requires_directory
         if absolute != profile.root and profile.root not in absolute.parents:
             raise dc.DirectoryError('TARGET_OUTSIDE_DECLARED_ROOTS')
         path = absolute.relative_to(profile.root).as_posix()
@@ -86,7 +86,7 @@ def _navigation(profile, overlay, request, fingerprints):
             if census._within(path, batch['source']):
                 # Native locator contents/anchors are generated only by apply.
                 raise dc.DirectoryError('FINAL_TARGET_REMOVED')
-        return path, unquote(url.fragment), False
+        return path, unquote(url.fragment), False, requires_directory
 
     for item in fingerprints:
         source = item['path']
@@ -99,7 +99,11 @@ def _navigation(profile, overlay, request, fingerprints):
             for link in doc.links:
                 budget.check_time()
                 try:
-                    target, anchor, archived = target_location(source, link.target)
+                    try:
+                        url = doc.link_url(link.target)
+                    except UnsupportedHTMLBase as exc:
+                        raise dc.DirectoryError('HTML_BASE_UNKNOWN') from exc
+                    target, anchor, archived, requires_directory = target_location(source, url)
                     if metadata_entries >= profile.budgets['max_entries']:
                         raise dc.DirectoryError('BUDGET_EXHAUSTED')
                     metadata_entries += 1
@@ -115,6 +119,8 @@ def _navigation(profile, overlay, request, fingerprints):
                         if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)):
                             raise dc.DirectoryError('TARGET_NOT_REGULAR')
                         is_dir = stat.S_ISDIR(info.st_mode)
+                    if requires_directory and not is_dir:
+                        raise dc.DirectoryError('FINAL_TARGET_MISSING')
                     if anchor:
                         if is_dir or not target.lower().endswith(('.md', '.markdown', '.html', '.htm')):
                             raise dc.DirectoryError('ANCHOR_FORMAT_UNKNOWN')

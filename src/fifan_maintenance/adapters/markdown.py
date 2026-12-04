@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import cached_property
 from html.parser import HTMLParser
+import posixpath
 import re
 import unicodedata
+from urllib.parse import unquote, urlsplit
 
 from markdown_it import MarkdownIt
 
@@ -16,24 +19,82 @@ class Link:
     kind: str = "link"
 
 
+class UnsupportedHTMLBase(ValueError):
+    """A relative link depends on an HTML base outside the supported subset."""
+
+
 @dataclass
 class Document:
     links: list[Link] = field(default_factory=list)
     anchors: set[str] = field(default_factory=set)
     paragraphs: list[tuple[int, str]] = field(default_factory=list)
     unsupported: list[str] = field(default_factory=list)
+    base_href: str | None = None
+
+    def link_url(self, target):
+        """Apply a local HTML base without opening or fetching anything."""
+        url = urlsplit(target)
+        if url.scheme or not self.base_href:
+            return url
+        base_path = self._local_base_path
+        if base_path is None:
+            raise UnsupportedHTMLBase
+        if url.netloc or url.path.startswith("/"):
+            return url
+        if not url.path:
+            return url._replace(path=base_path)
+        directory = base_path
+        if not base_path.endswith(("/", "/.", "/..")) and base_path not in (".", ".."):
+            directory = posixpath.dirname(base_path)
+        return url._replace(path=posixpath.join(directory, url.path))
+
+    @cached_property
+    def _local_base_path(self):
+        href = self.base_href
+        if any(ord(char) < 32 for char in href) or href != href.strip(" "):
+            return None
+        try:
+            base = urlsplit(href)
+            decoded = unquote(base.path, errors="strict")
+        except ValueError:
+            return None
+        # Rooted, network and ambiguous URL spellings need the actual host URL.
+        # Leave dot components for the consumer's project-root/path checks.
+        if (base.scheme or base.netloc or base.query or base.fragment or not base.path
+                or decoded.startswith("/") or decoded.count("/") != base.path.count("/")
+                or "\\" in decoded or any(ord(char) < 32 for char in decoded)
+                or re.search(r"%(?![0-9a-fA-F]{2})", base.path)
+                or any(after in (".", "..") and before != after
+                       for before, after in zip(base.path.split("/"), decoded.split("/")))):
+            return None
+        return base.path
 
 
 class _HTML(HTMLParser):
+    # Older HTMLParser versions only recognize script/style as raw text.
+    # Current versions already recognize the additional HTML text elements.
+    CDATACONTENT_ELEMENTS = ("script", "style", "title", "textarea", "iframe", "xmp", "noframes", "noembed")
+
     def __init__(self, result: Document, line: int):
         super().__init__(convert_charrefs=True)
         self.result, self.line = result, line
+        self.template_depth = 0
 
     def handle_starttag(self, tag, attrs):
-        attrs = dict(attrs)
+        if tag == "template":
+            self.template_depth += 1
+        if self.template_depth:
+            return
+        attrs = dict(reversed(attrs))  # HTML keeps the first occurrence of an attribute.
+        if tag == "base" and "href" in attrs:
+            if self.result.base_href is None:
+                self.result.base_href = attrs["href"] or ""
+            attrs.pop("href")
         for key in ("href", "src"):
-            if attrs.get(key):
-                self.result.links.append(Link(attrs[key], self.line + self.getpos()[0] - 1, "html"))
+            target = attrs.get(key)
+            # An explicit empty hyperlink (including bare href) still navigates.
+            if target or (key == "href" and key in attrs and tag in ("a", "area")):
+                self.result.links.append(Link(target or "", self.line + self.getpos()[0] - 1, "html"))
         for key in ("id", "name" if tag == "a" else "id"):
             if attrs.get(key):
                 self.result.anchors.add(attrs[key])
@@ -42,6 +103,10 @@ class _HTML(HTMLParser):
 
     handle_startendtag = handle_starttag
 
+    def handle_endtag(self, tag):
+        if tag == "template" and self.template_depth:
+            self.template_depth -= 1
+
 
 def github_slug(text: str) -> str:
     # GitHub keeps Unicode letters and punctuation such as underscore/hyphen.
@@ -49,8 +114,14 @@ def github_slug(text: str) -> str:
     return "".join(c for c in lowered if c in "-_ \u200c\u200d" or unicodedata.category(c)[0] in "LM" or unicodedata.category(c) in {"Nd", "Nl", "Pc"}).replace(" ", "-")
 
 
-def parse(text: str) -> Document:
+def parse(text: str, *, html_document: bool = False) -> Document:
     result = Document()
+    text = text.removeprefix("\ufeff")
+    if html_document:
+        parser = _HTML(result, 1)
+        parser.feed(text.replace("\r\n", "\n").replace("\r", "\n"))
+        parser.close()
+        return result
     parser = MarkdownIt("commonmark", {"html": True})
     env = {}
     tokens = parser.parse(text, env)

@@ -54,6 +54,68 @@ def snapshot(path):
             for item in paths}
 
 
+@pytest.fixture
+def large_case(case):
+    profile, request, quarantine, records = case
+    for index in range(35):
+        (profile.root / 'exports/old' / f'extra-{index}.bin').write_bytes(b'synthetic')
+    return profile, request, quarantine, records
+
+
+@pytest.mark.parametrize('max_entries', [60, 79, 80])
+def test_fresh_quarantine_reserves_both_metadata_scans(large_case, monkeypatch, max_entries):
+    profile, request, quarantine, records = large_case
+    data = copy.deepcopy(profile.data)
+    data['budgets']['max_entries'] = max_entries
+    profile = policy.load_profile(profile.root, profile.config, data)
+    original = {item['source']: snapshot(profile.root / item['source']) for item in request['items']}
+    if max_entries == 80:
+        plan = ops.preview(profile, request, quarantine, records)
+        record = ops.apply(profile, plan, quarantine, records, approve_plan=plan['fingerprint'])
+        assert record['state'] == 'Quarantined'
+        assert ops.verify(profile, record, quarantine, records)['status'] == 'Passed'
+        return
+
+    with pytest.raises(dc.DirectoryError) as error:
+        ops.preview(profile, request, quarantine, records)
+    assert error.value.reason_code == 'BUDGET_EXHAUSTED'
+    # The old implementation issued this sealed plan under the same profile.
+    with monkeypatch.context() as legacy:
+        legacy.setattr(ops, '_reserve_quarantine_metadata', lambda *args: None)
+        plan = ops.preview(profile, request, quarantine, records)
+    assert sum(len(item['manifest']['entries']) for item in plan['items']) == 40
+    with pytest.raises(dc.DirectoryError) as error:
+        ops.apply(profile, plan, quarantine, records, approve_plan=plan['fingerprint'])
+    assert error.value.reason_code == 'BUDGET_EXHAUSTED'
+    assert {source: snapshot(profile.root / source) for source in original} == original
+    assert not list(records.iterdir()) and not list(quarantine.iterdir())
+
+
+@pytest.mark.parametrize('entrypoint', ['recover', 'apply'])
+def test_legacy_quarantine_journal_remains_recoverable(large_case, monkeypatch, entrypoint):
+    profile, request, quarantine, records = large_case
+    data = copy.deepcopy(profile.data)
+    data['budgets']['max_entries'] = 60
+    profile = policy.load_profile(profile.root, profile.config, data)
+    original = {item['source']: snapshot(profile.root / item['source']) for item in request['items']}
+    with monkeypatch.context() as legacy:
+        legacy.setattr(ops, '_reserve_quarantine_metadata', lambda *args: None)
+        plan = ops.preview(profile, request, quarantine, records)
+        with pytest.raises(dc.DirectoryError) as error:
+            ops.apply(profile, plan, quarantine, records, approve_plan=plan['fingerprint'])
+    assert error.value.reason_code == 'BUDGET_EXHAUSTED'
+    journal = records / ('cleanup-' + plan['operation_id']) / 'journal.json'
+    pending = ops.load_record_metadata(profile, journal, records)
+    assert pending['intent']['action'] == 'quarantine'
+    assert all(not (profile.root / source).exists() for source in original)
+    candidate = journal if entrypoint == 'recover' else plan
+    record = getattr(ops, entrypoint)(profile, candidate, quarantine, records, approve_plan=plan['fingerprint'])
+    assert record['state'] == 'Quarantined' and record['intent'] is None
+    assert ops.verify(profile, record, quarantine, records)['status'] == 'Passed'
+    for item in plan['items']:
+        assert snapshot(quarantine / item['quarantine_relative']) == original[item['source']]
+
+
 def test_strict_file_and_directory_quarantine_restore_same_inodes(case):
     profile, request, quarantine, records = case
     before = {item['source']: snapshot(profile.root / item['source']) for item in request['items']}

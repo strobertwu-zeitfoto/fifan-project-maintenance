@@ -12,6 +12,7 @@ from .models import Context
 from .project import fingerprint, relative_parts
 
 DOMAINS = ('active', 'current_views', 'reused_archives', 'new_archives', 'external_records')
+STORAGE_ROLES = ('active', 'reused_archives', 'new_archives', 'external_records')
 REQUEST_FIELDS = {'version', 'active', 'views', 'reused_archives', 'new_archives',
                   'external_roots', 'external_records', 'baseline', 'allow_absent'}
 
@@ -31,7 +32,7 @@ def _unknown():
     return {'status': 'Unknown', 'bytes': None, 'items': [], 'reason': 'not-declared'}
 
 
-def _domain(items):
+def _domain(items, *, count_paths=False):
     known = all(x['status'] == 'Passed' for x in items)
     unique = {}
     for item in items:
@@ -43,9 +44,10 @@ def _domain(items):
                     known = False
             else:
                 unique[key] = item
-    return {'status': 'Passed' if known else 'Unknown',
-            'bytes': sum(x['bytes'] for x in unique.values()) if known else None,
-            'observed_bytes': sum(x['bytes'] for x in unique.values()), 'items': items}
+    counted = (x for x in items if x['status'] == 'Passed') if count_paths else unique.values()
+    total = sum(x['bytes'] for x in counted)
+    return {'status': 'Passed' if known else 'Unknown', 'bytes': total if known else None,
+            'observed_bytes': total, 'items': items}
 
 
 def measure(root, config, request):
@@ -177,7 +179,7 @@ def measure(root, config, request):
         return for_role(item, role)
 
     domains = {name: _unknown() for name in DOMAINS}
-    for name in ('active', 'reused_archives', 'new_archives', 'external_records'):
+    for name in STORAGE_ROLES:
         if name not in request:
             continue
         entries = request[name]
@@ -188,7 +190,8 @@ def measure(root, config, request):
         locations = [location(e, name == 'external_records') for e in entries]
         if len(set(locations)) != len(locations):
             raise ValueError('duplicate measurement path in domain')
-        domains[name] = _domain([read(e, name == 'external_records', name) for e in entries])
+        items = [read(e, name == 'external_records', name) for e in entries]
+        domains[name] = _domain(items, count_paths=name == 'active')
     if 'views' in request:
         if not isinstance(request['views'], list):
             raise ValueError('views must be a list')
@@ -246,9 +249,9 @@ def measure(root, config, request):
         baseline_checks.append({'root': owner, 'path': old['path'], 'status': 'Passed' if matched else 'Unknown'})
         if not matched:
             baseline_status = 'Unknown'
-    storage_items = [i for name in ('active', 'reused_archives', 'new_archives', 'external_records') for i in domains[name]['items']]
+    storage_items = [i for name in STORAGE_ROLES for i in domains[name]['items']]
     storage = _domain([dict(i) for i in storage_items])
-    if any(domains[n]['status'] != 'Passed' for n in ('active', 'reused_archives', 'new_archives', 'external_records')):
+    if any(domains[n]['status'] != 'Passed' for n in STORAGE_ROLES):
         storage.update(status='Unknown', bytes=None)
     storage['scope'] = 'declared files only; logical bytes deduplicated by device/inode; not allocated blocks or whole project'
     metrics['elapsed_seconds'] = round(time.monotonic() - started, 6)
@@ -292,14 +295,37 @@ def normalize_measurement(record):
                                        and item['bytes'] >= 0 and (present or absent)
                                        and isinstance(item.get('collected_at'), str) and bool(item['collected_at'])
                                        and isinstance(item.get('identity'), list) and bool(item['identity'])
+                                       and all(type(part) in (str, int) for part in item['identity'])
                                        and isinstance(item.get('path'), str) and isinstance(item.get('root'), str))
+                if name == 'active' and valid:
+                    # Older goals-v1 snapshots used inode totals here. Accept
+                    # either historical or current totals only when the actual
+                    # per-path observations and their shared identities agree.
+                    items = domain['items']
+                    paths = {i['path'] for i in items}
+                    valid = len(paths) == len(items) and all(i['root'] == result.get('root') for i in items)
+                    if valid:
+                        physical = _domain(items)
+                        logical = sum(i['bytes'] for i in items)
+                        valid = physical['status'] == 'Passed' and domain['bytes'] in (physical['bytes'], logical)
+                        if valid:
+                            domain['bytes'] = domain['observed_bytes'] = logical
                 if not valid:
                     domain['status'] = 'Unknown'
+                    domain['bytes'] = None
         result['measurement_coverage'] = {name: domains[name]['status'] for name in DOMAINS}
         if not isinstance(result.get('storage'), dict):
             result['storage'] = _unknown()
-        if any(domains[name]['status'] != 'Passed' for name in ('active', 'reused_archives', 'new_archives', 'external_records')):
-            result['storage']['status'] = 'Unknown'
+        storage = result['storage']
+        if storage.get('status') == 'Passed':
+            valid = all(domains[name]['status'] == 'Passed' for name in STORAGE_ROLES)
+            if valid:
+                items = [dict(item) for name in STORAGE_ROLES for item in domains[name]['items']]
+                observed = _domain(items)
+                valid = (observed['status'] == 'Passed' and type(storage.get('bytes')) is int
+                         and storage['bytes'] == observed['bytes'])
+            if not valid:
+                storage.update(status='Unknown', bytes=None)
         return result
     domains = {name: _unknown() for name in DOMAINS}
     items = []
@@ -367,7 +393,7 @@ def evaluate(before, after, goal):
     if kind == 'storage':
         def cohort(record):
             return {(role, item.get('root'), item.get('path'))
-                    for role in ('active', 'reused_archives', 'new_archives', 'external_records')
+                    for role in STORAGE_ROLES
                     for item in record.get('domains', {}).get(role, {}).get('items', [])}
         if cohort(before) != cohort(after):
             reasons.append('storage-cohort-mismatch')

@@ -1,5 +1,12 @@
 # 使用说明 / Usage
 
+## 1.6.0 文件覆盖与多批恢复
+
+检查结果的 `file_coverage` 列出声明数、实际盘点数、已取得哈希的文件数及跳过原因。普通通配扫描的声明数为 null；`zero_match` 为 true 表示完整枚举后零命中，为 null 表示枚举未完成。候选新增路径只展示限量样例，完整数量和待盘点数另列。比较结果可查看 before、after 两侧覆盖；新增成功观察仍进入 new 明细。
+
+历史报告的逐文件 `declared` 与 `inventoried` 分别记录声明和实际盘点证据，缺少逐文件索引时保留 null。多批恢复用 `session recovery-preview --output` 导出计划，再将原文件交给 `session recover --recovery-plan`。旧计划若已被展示脱敏破坏，使用原会话和日志重新导出。
+
+
 1.5.0 新入口和兼容范围见 [升级说明](UPGRADE_1_5.md)：分批引用与续办、动态复核包、明确生成物处置、联合预演、字面保留及绑定影响。详细版本与验收状态见 [版本记录](CHANGELOG.md) 和 [工程计划](ENGINEERING_PLAN.md)。
 
 推荐Python3.12，最低兼容3.9。官网：[www.fifanlabs.com](https://www.fifanlabs.com)。先确认真实项目、适用规则和本轮授权；不要把共同父目录当目标。
@@ -57,6 +64,8 @@ verify/recover的journal必须使用apply实际返回的路径。先核当前状
 
 ## 目录体检与归档
 
+多批归档和按原回执恢复会在 `batch_summary` 中逐批列出阶段、核验状态、载荷位置和日志。某批启动失败时，保留 `workflow_path`，在同一工程、归档根和记录根下用 `directory workflow --phase restore --resume <原回执>` 恢复已开始的批次。核验状态为 `Not run` 或位置为 `Unknown` 时，按原日志核实。需要保存完整逐批输出时，执行命令时指定工程外 `--output` 路径。输出预算极小时用返回的 `operation_id` 在原 `--records-dir` 下定位 `workflow-<operation_id>/workflow.json`。
+
 需要独立directory-profile：[示例](../examples/directory-profile.example.json)、[请求](../examples/directory-request.example.json)。所有绝对根和证据SHA必须重新绑定自己的真实对象，示例不授予移动权限。
 
 ```bash
@@ -88,3 +97,5 @@ CLI可由具有本地命令执行能力的Agent或人直接使用，不绑定模
 Passed表示明确范围内实际通过；Failed表示已检查并发现失败；Blocked表示所需前提不满足；Unknown表示覆盖/语义或证据不足；Not run表示没有运行。各域分别解释，不用单个全局标签掩盖缺口。
 
 [验证和平台限制](VALIDATION.md) · [开发测试](TESTING.md) · [依赖与声明](DEPENDENCIES.md)
+
+对精确来源保存的基线执行 `compare --plan` 时，传入与基线一致的 `--files` 或 `--task-profile` 及引用授权。基线单独指定了 `--max-seconds` 时，也传入相同的秒数。工具先核对基线的工程、范围、版本和预算，再读取计划参与文件。多批会话的输出请选择独立路径；清单、日志、绑定输入及读回的恢复计划若与输出重合，命令会在写入前拒绝。

@@ -397,6 +397,7 @@ def preview(profile, request, quarantine_root, records_dir):
                           'quarantine_relative': target, 'manifest': manifest,
                           'open_handles': _sample(profile, profile.root, source, quarantine, records)})
         _reserve(profile, items)
+        _reserve_quarantine_metadata(profile, items)
         plan = dc.seal({**_plan_base(profile, roots, 'quarantine', operation), 'request': request,
                         'request_sha256': dc.digest(request), 'qualification': qualification,
                         'material_sha256': qualification['material_sha256'], 'items': items})
@@ -409,6 +410,12 @@ def _reserve(profile, items):
     total = sum(item['manifest']['file_bytes'] for item in items)
     if entries * 2 > profile.budgets['max_hash_entries'] or total * 2 > profile.budgets['max_hash_bytes']:
         raise Error('BUDGET_EXHAUSTED', 'cleanup budget must cover preflight and mutation verification')
+
+
+def _reserve_quarantine_metadata(profile, items):
+    entries = sum(len(item['manifest']['entries']) for item in items)
+    if entries * 2 > profile.budgets['max_entries']:
+        raise Error('BUDGET_EXHAUSTED', 'cleanup metadata budget must cover preflight and mutation verification')
 
 
 def _reserve_artifact(profile, plan):
@@ -938,6 +945,8 @@ def apply(profile, plan, quarantine_root, records_dir, *, approve_plan):
             if record['restore_plan'] is not None or record['purge_plan'] is not None or record['state'] in {'Restored', 'Purged'}:
                 raise Error('PLAN_ALREADY_CONSUMED', 'cleanup reuse requires a fresh quarantine preview')
             return _move_continue(profile, record, quarantine, records, 'quarantine')
+        # Existing journals only need to verify or continue their remaining work.
+        _reserve_quarantine_metadata(profile, plan['items'])
         _before_write(profile)
         normalized = _policy().validate_request(profile, plan['request'])
         report = _qualification(profile, normalized)

@@ -10,16 +10,18 @@ Let AI read less unrelated material and focus on development.
 
 [简体中文](README.md) · English · [www.fifanlabs.com](https://www.fifanlabs.com)
 
-## Download 1.5.1
+The source tree is at **1.6.0**. [Changelog](docs/CHANGELOG.md)
+
+## Download 1.6.0
 
 | Download | Contents |
 | --- | --- |
-| **[Full toolkit ZIP (recommended)](https://github.com/strobertwu-zeitfoto/fifan-project-maintenance/releases/download/v1.5.1/fifan-project-maintenance-1.5.1.zip)** | CLI source, Skill, documentation, examples and tests; Python/environment not bundled |
-| [Companion Skill ZIP](https://github.com/strobertwu-zeitfoto/fifan-project-maintenance/releases/download/v1.5.1/fifan-project-maintenance-skill-1.5.1.zip) | Agent guidance; requires the CLI and its actual local path |
-| [Python wheel](https://github.com/strobertwu-zeitfoto/fifan-project-maintenance/releases/download/v1.5.1/fifan_project_maintenance-1.5.1-py3-none-any.whl) | For an existing Python environment; installing dependencies may need network access |
-| [SHA-256 checksums](https://github.com/strobertwu-zeitfoto/fifan-project-maintenance/releases/download/v1.5.1/SHA256SUMS) | Verify the three files above |
+| **[Full toolkit ZIP (recommended)](https://github.com/strobertwu-zeitfoto/fifan-project-maintenance/releases/download/v1.6.0/fifan-project-maintenance-1.6.0.zip)** | CLI source, Skill, documentation, examples and tests; Python/environment not bundled |
+| [Companion Skill ZIP](https://github.com/strobertwu-zeitfoto/fifan-project-maintenance/releases/download/v1.6.0/fifan-project-maintenance-skill-1.6.0.zip) | Agent guidance; requires the CLI and its actual local path |
+| [Python wheel](https://github.com/strobertwu-zeitfoto/fifan-project-maintenance/releases/download/v1.6.0/fifan_project_maintenance-1.6.0-py3-none-any.whl) | For an existing Python environment; installing dependencies may need network access |
+| [SHA-256 checksums](https://github.com/strobertwu-zeitfoto/fifan-project-maintenance/releases/download/v1.6.0/SHA256SUMS) | Verify the three files above |
 
-**[Installation](INSTALL.md#english-quick-start)** · [Release notes](https://github.com/strobertwu-zeitfoto/fifan-project-maintenance/releases/tag/v1.5.1) · [Latest release](https://github.com/strobertwu-zeitfoto/fifan-project-maintenance/releases/latest)
+**[Installation](INSTALL.md#english-quick-start)** · [Release notes](https://github.com/strobertwu-zeitfoto/fifan-project-maintenance/releases/tag/v1.6.0) · [Latest release](https://github.com/strobertwu-zeitfoto/fifan-project-maintenance/releases/latest)
 
 Recommended: macOS and Python 3.12. This is a local command-line toolkit; an Agent with local execution can install and operate it. See [validation scope](docs/VALIDATION.md).
 

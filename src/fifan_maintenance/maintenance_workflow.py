@@ -550,6 +550,10 @@ def _verify_after_file(run, profile, plan, journal):
     request = changes._validate_plan(run.profile.root, plan, run.profile.config, current=False)
     validate_preview_authorization(run.profile.root, profile, request)
     value = changes.verify(run.profile.root, journal, run.profile.config)
+    if value['operation_status'] == 'recovered':
+        _fail('AFTER_FILE_PLAN_RECOVERED')
+    if value['operation_status'] != 'applied':
+        _fail('AFTER_FILE_PLAN_INTERRUPTED')
     run.expect(value)
     return value
 

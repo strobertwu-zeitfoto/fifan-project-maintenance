@@ -146,6 +146,17 @@ def _group_counts(items, report):
     return counts
 
 
+def _complete_link_sources(report, sources):
+    """A changed source set is comparable only with a complete independent file index."""
+    files = report.get('files')
+    coverage = report.get('file_coverage')
+    if not isinstance(files, dict) or not isinstance(coverage, dict) or coverage.get('enumeration_complete') is not True:
+        return False
+    if not isinstance(sources, (list, dict)) or not all(isinstance(path, str) for path in sources):
+        return False
+    return set(sources) == {path for path in files if isinstance(path, str) and path.lower().endswith(('.md', '.markdown', '.html', '.htm'))}
+
+
 def _anchors(before, after):
     missing_both = 'anchors' not in before and 'anchors' not in after
     old, new = before.get('anchors'), after.get('anchors')
@@ -153,12 +164,12 @@ def _anchors(before, after):
             or any(not isinstance(path, str) or not isinstance(values, list) or any(not isinstance(value, str) for value in values)
                    for mapping in (old, new) if isinstance(mapping, dict) for path, values in mapping.items())):
         return {'status': 'Unknown', 'lost': None, 'added': None, 'legacy_missing_both': missing_both}
-    if old.keys() != new.keys():
+    if old.keys() != new.keys() and not (_complete_link_sources(before, old) and _complete_link_sources(after, new)):
         return {'status': 'Unknown', 'lost': None, 'added': None, 'legacy_missing_both': False}
     lost, added = [], []
-    for path in sorted(old):
-        lost.extend({'source': path, 'anchor': anchor} for anchor in sorted(set(old[path]) - set(new[path])))
-        added.extend({'source': path, 'anchor': anchor} for anchor in sorted(set(new[path]) - set(old[path])))
+    for path in sorted(old.keys() | new.keys()):
+        lost.extend({'source': path, 'anchor': anchor} for anchor in sorted(set(old.get(path, ())) - set(new.get(path, ()))))
+        added.extend({'source': path, 'anchor': anchor} for anchor in sorted(set(new.get(path, ())) - set(old.get(path, ()))))
     return {'status': 'Passed', 'lost': lost, 'added': added, 'legacy_missing_both': False}
 
 
@@ -220,7 +231,8 @@ def _compare_global(before, after):
     counts = {'new': len(added), 'existing': len(existing), 'resolved': len(resolved)}
     if not anchor_comparison['legacy_missing_both']:
         counts.update(lost_anchors=len(lost_anchors) if lost_anchors is not None else None, added_anchors=len(added_anchors) if added_anchors is not None else None)
-    return {**result, 'status': ('Failed' if lost_anchors or any(item.get('status') == 'Failed' for item in added) else 'Passed') if complete else 'Unknown', 'complete': complete,
+    has_new_issues = bool(lost_anchors) or any(item['status'] == 'Failed' for item in added)
+    return {**result, 'status': ('Failed' if has_new_issues else 'Passed') if complete else 'Unknown', 'complete': complete,
             'classification': 'definitive' if complete else 'provisional-observations', 'reasons': reasons,
             'new': added, 'existing': existing, 'resolved': resolved if complete else None,
             'counts': counts if complete else None,
@@ -228,7 +240,7 @@ def _compare_global(before, after):
             'group_counts': {'new': _group_counts(added, after), 'existing': _group_counts(existing, after), 'resolved': _group_counts(resolved, before) if complete else None},
             'grouping_basis': 'explicit historical declarations; current means not declared historical',
             'observed_counts': {'new': len(added), 'existing': len(existing)},
-            'no_new_issues': not added and not lost_anchors if complete else None}
+            'no_new_issues': not has_new_issues if complete else None}
 
 
 def _domain_compare(before, after, name, global_result):
@@ -247,8 +259,16 @@ def _domain_compare(before, after, name, global_result):
             reasons.append(label + ':DOMAIN_INCOMPLETE')
         if report.get('findings_truncated') or report.get('output_truncated') or report.get('finding_total') != len(report.get('findings', [])):
             reasons.append(label + ':FINDING_INDEX_INCOMPLETE')
-    if old_domain.get('scope') != new_domain.get('scope'):
-        reasons.append('DOMAIN_SCOPE_MISMATCH')
+    old_scope, new_scope = old_domain.get('scope'), new_domain.get('scope')
+    if old_scope != new_scope:
+        observed_source_change = (
+            name in ('local_targets', 'local_anchors', 'external')
+            and isinstance(old_scope, dict) and isinstance(new_scope, dict)
+            and {k: v for k, v in old_scope.items() if k != 'sources'} == {k: v for k, v in new_scope.items() if k != 'sources'}
+            and _complete_link_sources(before, old_scope.get('sources'))
+            and _complete_link_sources(after, new_scope.get('sources')))
+        if not observed_source_change:
+            reasons.append('DOMAIN_SCOPE_MISMATCH')
     try:
         def selected(report):
             values = []
@@ -276,13 +296,15 @@ def _domain_compare(before, after, name, global_result):
         if name == 'local_anchors' and lost is None:
             reasons.append('ANCHOR_INDEX_INCOMPLETE')
         complete = not reasons
-        return {**result, 'status': ('Failed' if lost or any(item.get('status') == 'Failed' for item in added) else 'Passed') if complete else 'Unknown', 'complete': complete, 'new': added, 'existing': existing, 'resolved': resolved if complete else None, 'counts': {'new': len(added), 'existing': len(existing), 'resolved': len(resolved)} if complete else None, 'observed_counts': {'new': len(added), 'existing': len(existing)}, 'lost_anchors': lost, 'no_new_issues': not added and not lost if complete else None, 'reasons': reasons, 'before_coverage': old_domain, 'after_coverage': new_domain}
+        has_new_issues = bool(lost) or any(item['status'] == 'Failed' for item in added)
+        return {**result, 'status': ('Failed' if has_new_issues else 'Passed') if complete else 'Unknown', 'complete': complete, 'new': added, 'existing': existing, 'resolved': resolved if complete else None, 'counts': {'new': len(added), 'existing': len(existing), 'resolved': len(resolved)} if complete else None, 'observed_counts': {'new': len(added), 'existing': len(existing)}, 'lost_anchors': lost, 'no_new_issues': not has_new_issues if complete else None, 'reasons': reasons, 'before_coverage': old_domain, 'after_coverage': new_domain}
     except (TypeError, ValueError, KeyError):
         return {**result, 'reasons': ['INVALID_DOMAIN_FINDINGS']}
 
 
 def compare_reports(before, after):
     result = _compare_global(before, after)
+    result['file_coverage'] = {'before': before.get('file_coverage'), 'after': after.get('file_coverage')}
     names = {'local_targets', 'local_anchors', 'external', 'document_hints', 'historical_metadata', 'archive_coverage'}
     result['domain_contract_version'] = 1
     result['domains'] = {name: _domain_compare(before, after, name, result) for name in sorted(names)}

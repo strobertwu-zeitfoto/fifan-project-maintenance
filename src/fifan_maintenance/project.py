@@ -95,6 +95,7 @@ def read_bytes(root: Path, rel: str, limit: int, *, probe: bool = True) -> bytes
             from .preview_policy import authorize_read
             if authorize_read(root, rel, before.st_size):
                 limit = min(limit, before.st_size)
+                probe = False
             chunks = []
             # Strict callers bound physical IO even on concurrent-growth failure.
             # The after-fstat check still rejects growth without an extra probe.

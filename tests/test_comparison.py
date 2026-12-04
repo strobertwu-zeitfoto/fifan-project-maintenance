@@ -170,3 +170,50 @@ def test_anchor_encoding_mismatch_is_not_comparable():
     before['anchors'] = after['anchors'] = {'docs/source.md': []}
     before['anchor_encoding'] = 'sha256'
     assert compare_reports(before, after)['status'] == 'Unknown'
+
+
+def test_new_success_observation_is_not_a_new_issue_in_either_scope():
+    success = finding(status='Passed', code='binding_verified')
+    success['evidence']['coverage_domains'] = ['local_targets']
+    before, after = report([finding(status='Failed')]), report([success])
+    for item in (before, after):
+        item['coverage_domains'] = {'local_targets': {'complete': True, 'status': 'Passed', 'scope': item['scope']}}
+    comparison = compare_reports(before, after)
+    for entry in (comparison, comparison['domains']['local_targets']):
+        assert entry['new'] == [success]
+        assert entry['counts']['new'] == 1
+        assert entry['status'] == 'Passed' and entry['no_new_issues'] is True
+    assert len(comparison['resolved']) == 1
+
+
+def test_cli_state_anchor_identity_survives_public_filename(tmp_path, capsys):
+    import hashlib
+    import json
+    from fifan_maintenance.cli import main
+
+    root = tmp_path / 'project'
+    docs = root / 'docs'
+    docs.mkdir(parents=True)
+    path = 'docs/password-policy.md'
+    body = b'# Public Heading\n'
+    (root / path).write_bytes(body)
+    before, request, plan = (tmp_path / name for name in ('before.json', 'request.json', 'plan.json'))
+    def command(name, *args):
+        status = main([name, '--project', str(root), *map(str, args)])
+        return status, capsys.readouterr().out
+
+    assert command('check', '--checks', 'links', '--state', before)[0] == 0
+    anchors = json.loads(before.read_text())['anchors'][path]
+    assert anchors == [hashlib.sha256(b'public-heading').hexdigest()]
+    request.write_text(json.dumps({'version': 2, 'operations': [{'kind': 'snapshot',
+        'path': path, 'destination': 'docs/new-copy.md', 'expected_sha256': hashlib.sha256(body).hexdigest(),
+        'origin': {'reference_base': 'docs', 'classification_basis': 'test'}}]}))
+    assert command('preview', '--request', request, '--plan', plan)[0] == 0
+    code, result = command('compare', '--before', before, '--plan', plan)
+    assert code == 0 and json.loads(result)['no_new_issues'] is True
+    assert json.loads(result)['added_anchors'] == [{'source': 'docs/new-copy.md', 'anchor': anchors[0]}]
+    (root / path).write_bytes(b'heading removed\n')
+    after = tmp_path / 'after.json'
+    assert command('check', '--checks', 'links', '--state', after)[0] == 0
+    code, result = command('compare', '--before', before, '--after', after)
+    assert code == 1 and json.loads(result)['lost_anchors'] == [{'source': path, 'anchor': anchors[0]}]

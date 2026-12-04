@@ -1,6 +1,7 @@
 """Directory workflow regressions use real engines and persisted receipts."""
 import copy
 import hashlib
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -11,6 +12,7 @@ from fifan_maintenance import directory_archive as archive_engine
 from fifan_maintenance import directory_census as census
 from fifan_maintenance import directory_common as dc
 from fifan_maintenance import directory_workflow as workflow
+from fifan_maintenance.cli import main
 from fifan_maintenance.project import load_config
 
 
@@ -35,6 +37,20 @@ def case(tmp_path):
     request = {'schema_version': 1, 'batches': [{'source': 'history', 'destination': 'batch',
         'closure': {'decision': 'closed', 'reason': 'synthetic closed batch', 'evidence': [
             {'path': 'closure.md', 'sha256': hashlib.sha256((root / 'closure.md').read_bytes()).hexdigest()}]}}]}
+    return profile, request, archive, records
+
+
+def second_batch(case):
+    profile, request, archive, records = case
+    (profile.root / 'history2').mkdir()
+    (profile.root / 'history2/other.bin').write_bytes(b'second payload')
+    data = copy.deepcopy(profile.data)
+    data['archive']['candidates'].append('history2')
+    data['classifications'].append({'path': 'history2', 'role': 'historical', 'reason': 'closed fixture'})
+    profile = dc.load_profile(profile.root, profile.config, data)
+    batch = copy.deepcopy(request['batches'][0])
+    batch.update(source='history2', destination='batch2')
+    request['batches'].append(batch)
     return profile, request, archive, records
 
 
@@ -137,17 +153,7 @@ wf.workflow(profile, phase='restore', records_dir=sys.argv[3], resume=sys.argv[4
 
 @pytest.mark.parametrize('batch_count', [1, 2])
 def test_archive_verification_count_retains_pilot_and_final_cross_batch_checks(case, monkeypatch, batch_count):
-    profile, request, archive, records = case
-    if batch_count == 2:
-        (profile.root / 'history2').mkdir()
-        (profile.root / 'history2/other.bin').write_bytes(b'second payload')
-        data = copy.deepcopy(profile.data)
-        data['archive']['candidates'].append('history2')
-        data['classifications'].append({'path': 'history2', 'role': 'historical', 'reason': 'closed fixture'})
-        profile = dc.load_profile(profile.root, profile.config, data)
-        batch = copy.deepcopy(request['batches'][0])
-        batch.update(source='history2', destination='batch2')
-        request['batches'].append(batch)
+    profile, request, archive, records = second_batch(case) if batch_count == 2 else case
     calls = []
     original = archive_engine.verify
     def counted(profile, journal, archive):
@@ -174,6 +180,146 @@ def test_archive_verification_count_retains_pilot_and_final_cross_batch_checks(c
                              archive_root=archive, records_dir=records)['status'] == 'Passed'
 
 
+def test_restore_same_receipt_when_second_batch_destination_already_exists(case):
+    profile, request, archive, records = second_batch(case)
+    (archive / 'batch2').mkdir()
+    (archive / 'batch2/other.bin').write_bytes(b'preexisting external payload')
+    result = workflow.workflow(profile, phase='archive', request=request, archive_root=archive, records_dir=records)
+    assert result['status'] == 'Blocked' and result['reason_code'] == 'DESTINATION_EXISTS'
+    path = result['workflow_path']
+    receipt = dc.load_artifact(path)
+    first, second = receipt['batches']
+    assert first['stage'] == 'Archived' and second['stage'] == 'New' and 'journal_path' not in second
+    assert result['restore_entry'] == {'phase': 'restore', 'resume': path,
+                                       'archive_root': str(archive), 'records_dir': str(records)}
+    assert result['batch_summary'] == [
+        {'source': 'history', 'recorded_stage': 'Archived', 'verification_status': 'Passed',
+         'payload_location': 'Archive', 'payload_path': str(archive / 'batch'), 'journal_path': first['journal_path'],
+         'historical_pilot_journal_path': first['pilot_journal_path'], 'recovery': 'ResumeRestore'},
+        {'source': 'history2', 'recorded_stage': 'New', 'verification_status': 'Not run',
+         'payload_location': 'Unknown', 'recovery': 'NotStarted'},
+    ]
+    assert (archive / 'batch/old.bin').read_bytes() == b'original\x00\xff\r\n'
+    assert not (profile.root / 'history/old.bin').exists()
+    restored = workflow.workflow(profile, phase='restore', resume=path, archive_root=archive, records_dir=records)
+    assert restored['status'] == 'Passed' and restored['state'] == 'Restored', restored
+    assert restored['workflow_path'] == path
+    assert (profile.root / 'history/old.bin').read_bytes() == b'original\x00\xff\r\n'
+    assert (profile.root / 'history2/other.bin').read_bytes() == b'second payload'
+    assert (archive / 'batch2/other.bin').read_bytes() == b'preexisting external payload'
+    assert not (archive / 'batch').exists()
+    assert dc.load_artifact(first['journal_path'])['state'] == 'Restored'
+    assert dc.load_artifact(path)['batches'][1] == second
+    restored_first, unstarted_second = restored['batch_summary']
+    assert restored_first['payload_location'] == 'Source'
+    assert restored_first['payload_path'] == str(profile.root / 'history')
+    assert restored_first['recorded_stage'] == restored_first['recovery'] == 'Restored'
+    assert unstarted_second == result['batch_summary'][1]
+    after_first = dc.load_artifact(path)
+    assert 'archive_metrics_artifact' not in after_first
+    assert after_first['metrics']['measurement_phase'] == 'restore'
+    # Simulate resuming a v1.5.2 receipt after its first successful restore.
+    del after_first['metrics']['measurement_phase']
+    dc.write_artifact(path, dc.seal(after_first), replace=True)
+    again = workflow.workflow(profile, phase='restore', resume=path, archive_root=archive, records_dir=records)
+    assert again['batch_summary'] == restored['batch_summary']
+    final = dc.load_artifact(path)
+    assert final['metrics']['measurement_phase'] == 'restore'
+    assert 'archive_metrics_artifact' not in final and not list(Path(path).parent.glob('archive-metrics-*.json'))
+    assert (profile.root / 'history/old.bin').read_bytes() == b'original\x00\xff\r\n'
+    assert (archive / 'batch2/other.bin').read_bytes() == b'preexisting external payload'
+
+
+def test_restore_same_receipt_does_not_treat_missing_journal_as_unstarted(case):
+    profile, request, archive, records = second_batch(case)
+    result = workflow.workflow(profile, phase='archive', request=request, archive_root=archive, records_dir=records)
+    assert result['status'] == 'Passed', result
+    path = result['workflow_path']
+    receipt = dc.load_artifact(path)
+    first, second = receipt['batches']
+    journal = Path(second['journal_path'])
+    # A complete legacy archive has the original observation but no phase
+    # field. Its metrics must survive a blocked restore and its retry.
+    archived_metrics = receipt['metrics']
+    assert archived_metrics.pop('measurement_phase') == 'archive'
+    dc.write_artifact(path, dc.seal(receipt), replace=True)
+    journal.rename(journal.with_suffix('.held'))
+    restored = workflow.workflow(profile, phase='restore', resume=path, archive_root=archive, records_dir=records)
+    assert restored['status'] == 'Blocked' and restored['reason_code'] == 'JOURNAL_INVALID'
+    for row, item in zip(restored['batch_summary'], (first, second)):
+        assert row['recorded_stage'] == 'Archived' and row['recovery'] == 'InspectReceipt'
+        assert row['payload_location'] == 'Unknown' and row['journal_path'] == item['journal_path']
+    assert restored['batch_summary'][0]['verification_status'] == 'Not run'
+    assert restored['batch_summary'][1]['verification_status'] == 'Unknown'
+    assert (archive / 'batch/old.bin').read_bytes() == b'original\x00\xff\r\n'
+    assert (archive / 'batch2/other.bin').read_bytes() == b'second payload'
+    assert dc.load_artifact(path)['batches'] == [first, second]
+    journal.with_suffix('.held').rename(journal)
+    restored = workflow.workflow(profile, phase='restore', resume=path, archive_root=archive, records_dir=records)
+    assert restored['status'] == 'Passed', restored
+    restored_receipt = dc.load_artifact(path)
+    saved = Path(restored_receipt['archive_metrics_artifact'])
+    assert dc.load_artifact(saved) == archived_metrics
+    saved_bytes = saved.read_bytes()
+    assert restored_receipt['metrics']['measurement_phase'] == 'restore'
+    assert restored_receipt['metrics']['archive_increase_bytes'] == 0 < archived_metrics['archive_increase_bytes']
+    again = workflow.workflow(profile, phase='restore', resume=path, archive_root=archive, records_dir=records)
+    assert again['status'] == 'Passed' and dc.load_artifact(path)['archive_metrics_artifact'] == str(saved)
+    assert saved.read_bytes() == saved_bytes and list(saved.parent.glob('archive-metrics-*.json')) == [saved]
+    assert (profile.root / 'history/old.bin').read_bytes() == b'original\x00\xff\r\n'
+    assert (profile.root / 'history2/other.bin').read_bytes() == b'second payload'
+
+
+@pytest.mark.parametrize('write_output', [False, True])
+def test_cli_compact_batch_summary_keeps_actual_status_and_restore_receipt(case, tmp_path, capsys, write_output):
+    profile, request, archive, records = second_batch(case)
+    (archive / 'batch2').mkdir()
+    profile_path, request_path = tmp_path / 'profile.json', tmp_path / 'request.json'
+    dc.write_artifact(profile_path, profile.data)
+    dc.write_artifact(request_path, request)
+    common = ['directory', 'workflow', '--project', str(profile.root), '--profile', str(profile_path),
+              '--archive-root', str(archive), '--records-dir', str(records)]
+    output = tmp_path / 'full-workflow.json'
+    args = ['--phase', 'archive', '--request', str(request_path), '--max-output-bytes', '1024']
+    if write_output:
+        args.extend(['--output', str(output)])
+    assert main(common + args) == 2
+    stdout = capsys.readouterr().out
+    result = json.loads(stdout)
+    assert len(stdout.encode('utf-8')) <= 1024
+    assert result['status'] == 'Blocked' and result['state'] == 'NeedsAttention'
+    assert result['output_truncated'] is True and result['batch_count'] == 2
+    assert result['reason_code'] == 'DESTINATION_EXISTS'
+    if write_output:
+        assert result['full_output_path'] == str(output)
+        full = json.loads(output.read_bytes())
+        assert [row['recovery'] for row in full['batch_summary']] == ['ResumeRestore', 'NotStarted']
+        assert full['workflow_path'] == result['workflow_path']
+    else:
+        assert 'full_output_path' not in result and not output.exists()
+    assert main(common + ['--phase', 'restore', '--resume', result['workflow_path']]) == 0
+    restored = json.loads(capsys.readouterr().out)
+    assert restored['batch_summary'][0]['payload_path'] == str(profile.root / 'history')
+
+
+def test_minimum_output_budget_identifies_the_same_receipt(case, tmp_path, capsys):
+    profile, request, archive, records = second_batch(case)
+    (archive / 'batch2').mkdir()
+    profile_path, request_path = tmp_path / 'profile.json', tmp_path / 'request.json'
+    dc.write_artifact(profile_path, profile.data)
+    dc.write_artifact(request_path, request)
+    args = ['directory', 'workflow', '--project', str(profile.root), '--profile', str(profile_path),
+            '--archive-root', str(archive), '--records-dir', str(records)]
+    assert main(args + ['--phase', 'archive', '--request', str(request_path), '--max-output-bytes', '128']) == 2
+    stdout = capsys.readouterr().out
+    result = json.loads(stdout)
+    assert len(stdout.encode('utf-8')) <= 128
+    assert result['status'] == 'Blocked' and result['output_truncated']
+    receipt = records / ('workflow-' + result['operation_id']) / 'workflow.json'
+    assert main(args + ['--phase', 'restore', '--resume', str(receipt)]) == 0
+    assert (profile.root / 'history/old.bin').read_bytes() == b'original\x00\xff\r\n'
+
+
 def test_final_archive_check_still_rejects_payload_change_after_immediate_verify(case, monkeypatch):
     profile, request, archive, records = case
     original = workflow._new_archive
@@ -186,3 +332,6 @@ def test_final_archive_check_still_rejects_payload_change_after_immediate_verify
     result = workflow.workflow(profile, phase='archive', request=request, archive_root=archive, records_dir=records)
     assert result['status'] == 'Blocked' and result['completion'] == 'incomplete'
     assert (archive / 'batch/old.bin').read_bytes() == b'external change after verified apply'
+    summary = result['batch_summary'][0]
+    assert summary['recorded_stage'] == 'Archived' and summary['verification_status'] == 'Failed'
+    assert summary['payload_location'] == 'Unknown' and 'payload_path' not in summary

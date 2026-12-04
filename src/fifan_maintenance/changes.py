@@ -17,6 +17,7 @@ import stat
 from contextlib import contextmanager
 from pathlib import Path
 
+from .file_xattrs import copy_xattrs
 from .inventory import protection_key
 
 VERSION = 1
@@ -140,7 +141,13 @@ def _parent(root, rel):
         os.close(fd)
 
 
-def _read(root, rel, config):
+def _file_identity(st):
+    # ctime also detects concurrent updates to the attributes or permissions.
+    return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_mode
+
+
+@contextmanager
+def _read_source(root, rel, config):
     _relative(rel, config)
     with _parent(root, rel) as (fd, name):
         f = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
@@ -152,20 +159,23 @@ def _read(root, rel, config):
             if st.st_size > limit:
                 raise ValueError("file exceeds change limit")
             from .preview_policy import authorize_read
-            if authorize_read(root, rel, st.st_size):
+            charged = authorize_read(root, rel, st.st_size)
+            if charged:
                 limit = min(limit, st.st_size)
-            with os.fdopen(os.dup(f), "rb") as stream:
-                data = stream.read(limit + 1)
-            end = os.fstat(f)
-            if len(data) > limit or (st.st_ino, st.st_size, st.st_mtime_ns) != (end.st_ino, end.st_size, end.st_mtime_ns):
-                raise ValueError("file changed during read")
-            # Verify the name still identifies the opened file.
+            with os.fdopen(os.dup(f), "rb", buffering=0) as stream:
+                data = stream.read(limit if charged else limit + 1)
+            # The directory entry must still identify the unchanged open file.
             named = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            if (named.st_dev, named.st_ino) != (st.st_dev, st.st_ino):
+            if len(data) != st.st_size or len(data) > limit or _file_identity(named) != _file_identity(st):
                 raise ValueError("file changed during read")
-            return data, stat.S_IMODE(st.st_mode)
+            yield fd, name, f, named, data
         finally:
             os.close(f)
+
+
+def _read(root, rel, config):
+    with _read_source(root, rel, config) as (_, _, _, named, data):
+        return data, stat.S_IMODE(named.st_mode)
 
 
 def _missing(root, rel):
@@ -318,7 +328,9 @@ def _output(output_dir, root):
 
 
 def _atomic(root, rel, data, mode, expected, config):
-    with _parent(root, rel) as (fd, name):
+    with _read_source(root, rel, config) as (fd, name, source, before, current):
+        if _hash(current) != expected or stat.S_IMODE(before.st_mode) != mode:
+            raise ValueError("concurrent modification")
         # mkstemp cannot be dirfd-relative; use an unpredictable O_EXCL name.
         import secrets
         temp = ".fifan-" + secrets.token_hex(16)
@@ -328,12 +340,15 @@ def _atomic(root, rel, data, mode, expected, config):
                 stream.write(data)
                 stream.flush()
                 os.fchmod(stream.fileno(), mode)
+                copy_xattrs(source, stream.fileno(), MAX_BYTES)
+                if stat.S_IMODE(os.fstat(stream.fileno()).st_mode) != mode:
+                    raise ValueError("extended attributes changed replacement permissions")
                 os.fsync(stream.fileno())
-            before = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            current, current_mode = _read(root, rel, config)
+                candidate = os.fstat(stream.fileno())
+            if _file_identity(candidate) != _file_identity(os.stat(temp, dir_fd=fd, follow_symlinks=False)):
+                raise ValueError("replacement candidate changed before publication")
             after = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            identity = lambda st: (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, st.st_mode)
-            if _hash(current) != expected or current_mode != mode or identity(before) != identity(after):
+            if _file_identity(before) != _file_identity(after):
                 raise ValueError("concurrent modification")
             # No portable compare-and-swap rename exists here. Non-cooperating
             # editors must be stopped; they can still race this final replace.
@@ -980,10 +995,14 @@ def _validate_plan_v2(root, plan, config, current):
     return request
 
 
-def overlay(root: Path, plan: dict, config: dict) -> dict:
+def overlay(root: Path, plan: dict, config: dict, *, task_config=None) -> dict:
     """Return fingerprint-checked proposed bytes, never a disk-backed candidate."""
     root = _root(root)
     with _project_lock(root, exclusive=False):
+        if task_config is not None:
+            from .preview_policy import validate_preview_scope
+            request = _validate_plan(root, plan, config, current=False)
+            validate_preview_scope(root, task_config, request)
         _validate_plan(root, plan, config)
         sources = {op["path"]: _read(root, op["path"], config) for op in plan["operations"]}
         for op in plan["operations"]:

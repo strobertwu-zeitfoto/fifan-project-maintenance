@@ -385,6 +385,38 @@ def test_existing_precise_file_plan_requires_and_uses_own_approval(case, tmp_pat
     assert 'backups' not in json.dumps(artifact)
 
 
+def test_completed_file_workflow_blocks_live_verification_after_independent_recovery(case, tmp_path):
+    from fifan_maintenance import changes
+    profile, request, quarantine, records = case
+    path = profile.root / 'current/entry.md'
+    original = path.read_bytes()
+    after = task_profile(case, tmp_path)
+    file_plan = changes.preview(profile.root, {'operations': [{'type': 'replace', 'path': 'current/entry.md',
+                                'old': 'Retain this exact current contract.', 'new': 'Approved replacement.'}]}, profile.config)
+    plan_path = tmp_path / 'file-plan.json'
+    dc.write_artifact(plan_path, file_plan)
+    after.update(kind='file-plan', plan=str(plan_path), approve_plan=file_plan['operation_id'])
+    cleanup_plan = ops.preview(profile, request, quarantine, records)
+    arguments = dict(mode='quarantine', approve_plan=cleanup_plan['fingerprint'], after=after,
+                     Q=quarantine, records_dir=records)
+    result = mw.workflow(profile, request=request, plan=cleanup_plan, **arguments)
+    assert result['status'] == 'Passed' and path.read_bytes() != original
+    receipt_path = Path(result['workflow_path'])
+    applied = mw.workflow(profile, resume=receipt_path, **arguments)
+    assert applied['live_verification'] == 'Passed'
+    journal_path = Path(result['after_action']['journal_path'])
+    recovered = changes.recover(profile.root, journal_path, profile.config)
+    assert recovered['status'] == 'recovered' and path.read_bytes() == original
+    assert changes.verify(profile.root, recovered, profile.config)['status'] == 'Passed'
+    before = (receipt_path.read_bytes(), journal_path.read_bytes())
+    resumed = mw.workflow(profile, resume=receipt_path, **arguments)
+    assert resumed['status'] == resumed['live_verification'] == 'Blocked', resumed
+    assert resumed['reason_code'] == 'AFTER_FILE_PLAN_RECOVERED'
+    assert resumed['recorded_state'] == 'Completed'
+    assert (receipt_path.read_bytes(), journal_path.read_bytes()) == before
+    assert path.read_bytes() == original
+
+
 def test_file_move_and_snapshot_are_not_reported_as_body_reduction(case, tmp_path):
     from fifan_maintenance import changes
     profile, _, _, _ = case

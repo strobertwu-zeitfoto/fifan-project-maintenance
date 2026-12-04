@@ -40,6 +40,32 @@ def test_large_unicode_crlf_reading_has_no_gap_duplicate_or_host_truncation(tmp_
     assert page['source_bytes'] == len(text.encode())
 
 
+def test_complete_text_page_fits_even_when_partial_cursor_envelope_does_not(tmp_path, config):
+    text = 'a' * 470
+    (tmp_path / 'sample.md').write_text(text)
+    page = read_document(tmp_path, config, 'sample.md', max_output_bytes=1024)
+    assert page['content'] == text
+    assert page['complete'] and page['next_cursor'] is None
+    assert page['output_bytes'] == len(bounded_json(page, 1024).encode()) <= 1024
+
+
+def test_bom_outline_section_and_line_ranges_use_original_byte_offsets(tmp_path, config):
+    first = '\ufeff# 标题\r\n开头\r\n'.encode()
+    raw = first + b'# Other\r\n'
+    (tmp_path / 'bom.md').write_bytes(raw)
+    outline = read_document(tmp_path, config, 'bom.md', outline=True)
+    assert outline['sha256'] == hashlib.sha256(raw).hexdigest()
+    assert [item['anchor'] for item in outline['headings']] == ['标题', 'other']
+    one, two = outline['headings']
+    assert one['line'] == 1 and one['start_byte'] == 0
+    assert one['end_byte'] == len('\ufeff# 标题\r\n'.encode())
+    assert one['section_end_byte'] == two['start_byte'] == len(first)
+    for selector in ({'heading': '#标题'}, {'section_id': one['section_id']}, {'lines': '1:2'}):
+        page = read_document(tmp_path, config, 'bom.md', **selector)
+        assert page['source_start_byte'] == 0 and page['source_end_byte'] == len(first)
+        assert page['content'].encode() == first
+
+
 def test_cursor_rejects_source_config_path_drift_and_malformed_tokens(tmp_path, config):
     raw = ('# A\n' + '内容' * 3000).encode()
     (tmp_path / 'a.md').write_bytes(raw)

@@ -39,3 +39,5 @@ ArchivedResolved 只表示原路径已通过记录定位到归档，不等于旧
 准确命令、schema、运行限制及实际证据见工程 [USAGE](https://github.com/strobertwu-zeitfoto/fifan-project-maintenance/blob/main/docs/USAGE.md) 的 1.3 节；正式脚本默认 inspect，不把验证驱动当业务入口。未运行平台、真实编辑器 UI、业务脚本及用户接受分别保留 Not run/Unknown。
 
 公开报告放在归档载荷根之外，避开records中的`*.directory.json`和`workflow-*/`私有空间；普通records报告仍可用。搜索恢复中断可用原workflow的restore-resume继续，保留原根和记录，不另造操作。
+
+1.5.2 的多批目录归档及按原工作流回执恢复会返回逐批摘要。直接传入单个归档引擎日志时，按该日志的恢复结果核对。整单中断时先核对每批的阶段、载荷位置和原日志；原回执支持恢复已开始的批次，尚未启动的批次保持原样。结果有输出预算时，可用原命令的工程外 `--output` 文件查看完整摘要。输出预算极小时用返回的 `operation_id` 在原 `--records-dir` 下定位 `workflow-<operation_id>/workflow.json`。

@@ -113,6 +113,37 @@ def test_current_reference_blocks_and_override_is_per_file_and_fingerprint(tmp_p
     assert impact(prof, req)['status'] == 'Blocked'
 
 
+def test_html_base_relative_reference_blocks_archive_and_unsupported_base_stays_unknown(tmp_path):
+    prof, req = archive_fixture(tmp_path)
+    entry = tmp_path / 'refs/page.html'
+    entry.write_text("<base href='../old/'><a href='run/data.bin'>attachment</a>")
+    result = impact(prof, req)
+    assert result['status'] == 'Blocked'
+    assert any(item['kind'] == 'local-link' and item['path'] == 'refs/page.html'
+               for item in result['batches'][0]['current_dependencies'])
+
+    entry.write_text("<base href='/old/'><a href='run/data.bin'>attachment</a>")
+    result = impact(prof, req)
+    assert result['status'] == 'Unknown'
+    assert any(item['reason_code'] == 'REFERENCE_URL_UNKNOWN' and item['path'] == 'refs/page.html'
+               for item in result['batches'][0]['unknowns'])
+
+
+def test_html_empty_href_records_base_navigation_as_a_local_link(tmp_path):
+    prof, req = archive_fixture(tmp_path)
+    entry = tmp_path / 'refs/page.html'
+    base = '<base href="../old/run/data.bin">'
+    entry.write_text(base + '<a>omitted</a><img src="">')
+    result = impact(prof, req)
+    assert not any(item['kind'] == 'local-link' for item in result['batches'][0]['current_dependencies'])
+
+    entry.write_text(base + '<a href="">attachment</a>')
+    result = impact(prof, req)
+    assert result['status'] == 'Blocked'
+    assert any(item['kind'] == 'local-link' and item['path'] == 'refs/page.html'
+               for item in result['batches'][0]['current_dependencies'])
+
+
 def test_history_only_references_and_known_absent_keep_missing_status(tmp_path):
     prof, req = archive_fixture(tmp_path, references=[{'path': 'refs', 'role': 'historical'}])
     (tmp_path / 'refs/old.sh').write_text('cat old/run/data.bin\n')

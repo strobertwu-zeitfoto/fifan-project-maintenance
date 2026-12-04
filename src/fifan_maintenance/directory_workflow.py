@@ -11,7 +11,17 @@ from .directory_common import (DirectoryError, digest, external_roots, load_arti
                                validate_seal, write_artifact, canonical_destination, roots_overlap)
 
 
-def _public(value):
+# Older sealed workflow receipts identify archive observations with this note.
+_ARCHIVE_MEASUREMENT_NOTE = 'Observed before this final receipt update; subsequent record writes are not attributed or hidden.'
+
+
+def _archive_not_started(item):
+    # New also describes the active slot after a verified pilot was restored.
+    return item.get('stage') == 'New' and not any(
+        name in item for name in ('journal_path', 'plan_path', 'restore_plan_path'))
+
+
+def _public(value, archive_checks):
     keys = ('status', 'state', 'phase', 'last_action', 'workflow_path', 'root', 'reason_code',
             'operation_id', 'completion', 'metrics', 'steps', 'next_action')
     result = {key: value[key] for key in keys if key in value}
@@ -22,8 +32,33 @@ def _public(value):
     if isinstance(result.get('metrics'), dict):
         fields = ('status', 'project_reduction_bytes', 'archive_increase_bytes',
                   'records_increase_bytes', 'combined_delta_bytes', 'storage_release',
-                  'exclusive_attribution', 'measurement_note', 'warnings')
+                  'exclusive_attribution', 'measurement_phase', 'measurement_note', 'warnings')
         result['metrics'] = {key: value['metrics'][key] for key in fields if key in value['metrics']}
+    if value['batches']:
+        result['batch_summary'] = []
+        for item in value['batches']:
+            check = archive_checks.get(item.get('source'), {})
+            row = {'source': item.get('source'), 'recorded_stage': item.get('stage', 'Unknown'),
+                   'verification_status': check.get('status', 'Not run'),
+                   'payload_location': check.get('payload_location', 'Unknown')}
+            for name in ('payload_path', 'reason_code'):
+                if name in check:
+                    row[name] = check[name]
+            if item.get('journal_path'):
+                row['journal_path'] = item['journal_path']
+            if item.get('pilot_journal_path'):
+                row['historical_pilot_journal_path'] = item['pilot_journal_path']
+            if _archive_not_started(item):
+                row['recovery'] = 'NotStarted'
+            elif check.get('status') == 'Passed' and check.get('state') == 'Restored':
+                row['recovery'] = 'Restored'
+            elif row['verification_status'] == 'Passed' and check.get('state') == 'Archived':
+                row['recovery'] = 'ResumeRestore'
+            else:
+                row['recovery'] = 'InspectReceipt'
+            result['batch_summary'].append(row)
+        result['restore_entry'] = {'phase': 'restore', 'resume': value['workflow_path'],
+                                   'archive_root': value['archive_root'], 'records_dir': value['records_dir']}
     return result
 
 
@@ -51,6 +86,7 @@ class _Run:
             raise DirectoryError('EXTERNAL_ROOT_NOT_AUTHORIZED')
         self.arc = archive_root
         self.limit = profile.budgets['max_artifact_bytes']
+        self.archive_checks = {}
         if phase == 'archive' or archive_root is not None:
             self.arc, _ = external_roots(profile, archive_root, records_dir)
         if resume:
@@ -152,6 +188,28 @@ class _Run:
         if result.get('status') != 'Passed' or state is not None and result.get('state') != state:
             raise DirectoryError(result.get('reason_code') or 'WORKFLOW_VERIFICATION_FAILED')
 
+    def check_archive(self, item, journal, state=None):
+        from .directory_archive import verify
+        source = item.get('source')
+        if source is not None:
+            self.archive_checks[source] = {'status': 'Unknown'}
+        checked = verify(self.profile, journal, self.arc)
+        if source is not None:
+            status = checked['status']
+            observation = {'status': status, 'state': checked['state']}
+            if status == 'Passed' and (state is None or checked['state'] == state):
+                batch = journal['plan']['batches'][0]
+                location = checked['batches'][0]['location']
+                path = self.arc / batch['destination'] if location == 'Archive' else self.profile.root / batch['source']
+                observation.update(payload_location=location, payload_path=str(path))
+            elif status == 'Passed':
+                observation['status'] = 'Failed'
+            if checked.get('issues'):
+                observation['reason_code'] = checked['issues'][0]['reason_code']
+            self.archive_checks[source] = observation
+        self.expect(checked, state)
+        return checked
+
 
 def _inspect(run):
     from .directory_census import census, impact
@@ -228,8 +286,7 @@ def _new_archive(run, batch, item, purpose):
     run.checkpoint()
     run.before_write()
     journal = engine.apply(run.profile, plan, run.arc, run.records)
-    checked = engine.verify(run.profile, journal, run.arc)
-    run.expect(checked, 'Archived')
+    checked = run.check_archive(item, journal, 'Archived')
     run.step(purpose, checked, item['journal_path'])
     return journal
 
@@ -240,9 +297,9 @@ def _restore_one(run, item, journal):
     item['restore_plan_path'] = run.save('restore-plan', plan)
     run.checkpoint()
     run.before_write()
+    run.archive_checks.pop(item.get('source'), None)
     journal = engine.restore(run.profile, plan, run.arc, run.records)
-    checked = engine.verify(run.profile, journal, run.arc)
-    run.expect(checked, 'Restored')
+    checked = run.check_archive(item, journal, 'Restored')
     run.step('restore-verified', checked, item['journal_path'])
     return journal
 
@@ -254,6 +311,7 @@ def _finish_pilot(run, item):
     for name in ('journal_path', 'plan_path', 'restore_plan_path'):
         if name in item:
             item['pilot_' + name] = item.pop(name)
+    run.archive_checks.pop(item['source'], None)
     item['pilot_done'], item['stage'] = True, 'New'
     run.checkpoint()
 
@@ -269,8 +327,7 @@ def _resume_prepared_archive(run, batch, item):
         raise DirectoryError('JOURNAL_INVALID')
     run.before_write()
     journal = engine.apply(run.profile, plan, run.arc, run.records)
-    checked = engine.verify(run.profile, journal, run.arc)
-    run.expect(checked, 'Archived')
+    checked = run.check_archive(item, journal, 'Archived')
     run.step('prepared-archive-resumed', checked, item['journal_path'])
     return journal
 
@@ -300,10 +357,8 @@ def _archive(run):
             if current.get('state') not in ('Archived', 'Restored'):
                 run.before_write()
                 current = engine.recover(run.profile, current, run.arc, run.records)
-            checked = engine.verify(run.profile, current, run.arc)
-            run.expect(checked)
+            run.check_archive(item, current, 'Archived' if item['stage'] == 'Archived' else None)
             if item['stage'] == 'Archived':
-                run.expect(checked, 'Archived')
                 continue
             if current['state'] == 'Restored':
                 if index != 0 or item['stage'] not in ('PilotApplying', 'PilotRestoring', 'New') or item['stage'] == 'New' and not item['pilot_done']:
@@ -329,18 +384,19 @@ def _archive(run):
             # Fresh archives were just verified by _new_archive. Existing
             # operations still need this check, and every batch is checked
             # again below after all other batches have completed.
-            run.expect(engine.verify(run.profile, current, run.arc), 'Archived')
+            run.check_archive(item, current, 'Archived')
         item['stage'] = 'Archived'
         run.checkpoint()
     # Recheck current terminal states, never reuse a superseded pilot receipt.
     for item in run.value['batches']:
-        run.expect(engine.verify(run.profile, run.load_journal(item['journal_path']), run.arc), 'Archived')
+        run.archive_checks.pop(item['source'], None)
+        run.check_archive(item, run.load_journal(item['journal_path']), 'Archived')
     run.value['state'], run.value['status'] = 'Completed', 'Passed'
     run.value['completion'] = 'all_archived'
     run.checkpoint()
     after = measure(run.profile, request, run.arc, run.records)
     run.value['metrics'] = evaluate(run.value['measure_before'], after)
-    run.value['metrics']['measurement_note'] = 'Observed before this final receipt update; subsequent record writes are not attributed or hidden.'
+    run.value['metrics'].update(measurement_phase='archive', measurement_note=_ARCHIVE_MEASUREMENT_NOTE)
 
 
 def _restore(run, supplied_journal):
@@ -357,8 +413,21 @@ def _restore(run, supplied_journal):
             targets = [{'journal_path': run.value['search_journal']}]
     if not targets:
         raise DirectoryError('INVALID_INPUT')
+    did_restore = False
     for item in targets:
-        journal = run.load_journal(item['journal_path'])
+        if _archive_not_started(item):
+            continue
+        path = item.get('journal_path')
+        journal = None
+        try:
+            if path:
+                journal = run.load_journal(path)
+        except FileNotFoundError:
+            pass
+        if journal is None:
+            if 'source' in item:
+                run.archive_checks[item['source']] = {'status': 'Unknown', 'reason_code': 'JOURNAL_INVALID'}
+            raise DirectoryError('JOURNAL_INVALID', 'restore batch has no readable active engine journal')
         if journal.get('kind') == 'directory-archive':
             if run.arc is None:
                 raise DirectoryError('EXTERNAL_ROOT_NOT_AUTHORIZED')
@@ -367,7 +436,8 @@ def _restore(run, supplied_journal):
                 journal = directory_archive.recover(run.profile, journal, run.arc, run.records)
             if journal.get('state') != 'Restored':
                 _restore_one(run, item, journal)
-            run.expect(directory_archive.verify(run.profile, run.load_journal(item['journal_path']), run.arc), 'Restored')
+            run.archive_checks.pop(item.get('source'), None)
+            run.check_archive(item, run.load_journal(path), 'Restored')
         elif journal.get('kind') == 'search-config':
             if journal.get('state') == 'Restoring':
                 run.before_write()
@@ -382,16 +452,21 @@ def _restore(run, supplied_journal):
         else:
             raise DirectoryError('DIRECTORY_FORMAT_UNSUPPORTED')
         item['stage'] = 'Restored'
+        did_restore = True
         run.checkpoint()
     run.value['state'], run.value['status'] = 'Restored', 'Passed'
-    run.value['completion'] = 'all_recovered'
+    run.value['completion'] = 'all_recovered' if did_restore else 'nothing_to_restore'
     if run.value.get('measure_before') is not None and run.value.get('request') and run.arc is not None:
         from .directory_metrics import measure, evaluate
-        if run.value.get('metrics') and 'archive_metrics_artifact' not in run.value:
-            run.value['archive_metrics_artifact'] = run.save('archive-metrics', run.value['metrics'])
+        previous = run.value.get('metrics', {})
+        was_archive = previous.get('measurement_phase') == 'archive' or (
+            'measurement_phase' not in previous and previous.get('measurement_note') == _ARCHIVE_MEASUREMENT_NOTE)
+        if was_archive and 'archive_metrics_artifact' not in run.value:
+            run.value['archive_metrics_artifact'] = run.save('archive-metrics', previous)
         run.checkpoint()
         run.value['metrics'] = evaluate(run.value['measure_before'], measure(run.profile, run.value['request'], run.arc, run.records))
-        run.value['metrics']['measurement_note'] = 'Restored terminal observation before this final receipt update; later writes remain unmeasured.'
+        run.value['metrics'].update(measurement_phase='restore', measurement_note=(
+            'Restored terminal observation before this final receipt update; later writes remain unmeasured.'))
 
 
 def workflow(profile, *, phase='inspect', request=None, plan=None, journal=None,
@@ -435,9 +510,9 @@ def workflow(profile, *, phase='inspect', request=None, plan=None, journal=None,
             run.value['steps'].append({'step': phase + '-blocked', 'status': 'Blocked', 'state': 'NeedsAttention',
                                        'reason_code': run.value['reason_code'], 'artifact': None})
             run.checkpoint()
-            return _public(run.value)
+            return _public(run.value, run.archive_checks)
         if run.value.get('status') == 'Passed':
             run.value.pop('reason_code', None)
             run.value.pop('next_action', None)
         run.checkpoint()
-        return _public(run.value)
+        return _public(run.value, run.archive_checks)

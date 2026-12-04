@@ -3,9 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import posixpath
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote
 
-from ..adapters.markdown import parse
+from ..adapters.markdown import UnsupportedHTMLBase, parse
 from ..models import Finding
 from ..inventory import matches
 
@@ -50,12 +50,14 @@ def run(ctx):
             # Slugs belong to the full original document, even when historical
             # source links are hidden by an explicitly declared reading view.
             fulltext = ctx.read_bytes(path).decode("utf-8")
-            full = parse(fulltext)
+            html_document = path.lower().endswith((".html", ".htm"))
+            full = parse(fulltext, html_document=html_document)
             views = task.get("views", []) if task else []
             if any(view.get("path") == path for view in views):
                 from ..reading import select_view
-                current = parse(select_view(fulltext, path, views))
+                current = parse(select_view(fulltext, path, views), html_document=html_document)
                 current.anchors = full.anchors
+                current.base_href = full.base_href
                 documents[path] = current
             else:
                 documents[path] = full
@@ -96,7 +98,10 @@ def run(ctx):
                         domains[name]["status"] = "Failed"
                 findings.append(Finding("links", code, message, source, link.line, status=status, evidence={"target": link.target, "normalized_target": normalized_target, "anchor": anchor, "kind": link.kind, "line_precision": "token-block", "coverage_domains": list(selected_domains), **evidence}))
             try:
-                url = urlsplit(link.target)
+                url = doc.link_url(link.target)
+            except UnsupportedHTMLBase:
+                report("html-base-unknown", "HTML 基准地址的相对链接语义未验证", "Unknown")
+                continue
             except ValueError:
                 report("invalid-url", "链接语法无法解析", "Unknown")
                 continue
@@ -122,8 +127,10 @@ def run(ctx):
             try:
                 exists = ctx.exists(target)
                 domains["local_targets"]["checked"] += 1
-                if not exists:
-                    report("missing-target", "本地链接目标不存在", domain_names=["local_targets"], resolved_target=target)
+                requires_directory = decoded.endswith("/") or decoded.rsplit("/", 1)[-1] in (".", "..")
+                if not exists or requires_directory and not ctx.is_dir(target):
+                    message = "本地链接的尾部路径要求目录" if exists else "本地链接目标不存在"
+                    report("missing-target", message, domain_names=["local_targets"], resolved_target=target)
                     if url.fragment:
                         incomplete(["local_anchors"], "ANCHOR_TARGET_MISSING")
                     continue

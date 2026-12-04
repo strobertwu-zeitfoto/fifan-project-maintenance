@@ -1,11 +1,15 @@
 import copy
 import json
 import os
+import plistlib
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from fifan_maintenance import changes as c
+from fifan_maintenance import file_xattrs
 
 
 @pytest.fixture
@@ -37,6 +41,99 @@ def test_roundtrip(setup):
     assert (root / "old.md").read_text() == "history"
     assert not (root / "docs").exists()
     assert c.verify(root, restored, cfg)["status"] == "Passed"
+
+
+@pytest.fixture
+def attributes():
+    if sys.platform == "darwin":
+        def put(path, name, value):
+            subprocess.run(["/usr/bin/xattr", "-wx", name, value.hex(), path], check=True)
+
+        def get(path, name):
+            result = subprocess.check_output(["/usr/bin/xattr", "-px", name, path], text=True)
+            return bytes.fromhex(result)
+        return put, get
+    if hasattr(os, "setxattr"):
+        return os.setxattr, os.getxattr
+    pytest.skip("extended attribute test requires the macOS or Linux API")
+
+
+@pytest.mark.parametrize("version", [1, 2])
+def test_replace_and_recover_preserve_live_extended_attributes(setup, attributes, version):
+    root, out, cfg = setup
+    put, get = attributes
+    doc = root / "README.md"
+    tag_name = "com.apple.metadata:_kMDItemUserTags" if sys.platform == "darwin" else "user.tags"
+    tags = plistlib.dumps(["Blue\n4", "Project\n0"], fmt=plistlib.FMT_BINARY)
+    put(doc, tag_name, tags)
+    req = {"operations": request()["operations"][:1]}
+    if version == 2:
+        req["version"] = version
+    plan = c.preview(root, req, cfg)
+    # An attribute added after preview belongs to the live source.
+    put(doc, "user.fifan-original", b"\x00\xfforiginal")
+    applied = c.apply(root, plan, cfg, out)
+    assert doc.read_bytes() == b"new\r\ntwo\r\n"
+    assert get(doc, tag_name) == tags
+    assert get(doc, "user.fifan-original") == b"\x00\xfforiginal"
+    updated_tags = plistlib.dumps(["Orange\n7"], fmt=plistlib.FMT_BINARY)
+    put(doc, tag_name, updated_tags)
+    put(doc, "user.fifan-subsequent", b"added after apply")
+    restored = c.recover(root, Path(applied["journal_path"]), cfg)
+    assert c.verify(root, restored, cfg)["status"] == "Passed"
+    assert doc.read_bytes() == b"one\r\ntwo\r\n"
+    assert get(doc, tag_name) == updated_tags
+    assert get(doc, "user.fifan-original") == b"\x00\xfforiginal"
+    assert get(doc, "user.fifan-subsequent") == b"added after apply"
+
+
+@pytest.mark.parametrize("phase,side", [("apply", b"one"), ("recover", b"new")])
+@pytest.mark.parametrize("copy_failure", ["refused", "ignored", "concurrent"])
+def test_attribute_copy_failure_preserves_source(setup, attributes, monkeypatch, phase, side, copy_failure):
+    root, out, cfg = setup
+    put, get = attributes
+    doc = root / "README.md"
+    name = "user.fifan-preserve"
+    put(doc, name, b"before")
+    plan = c.preview(root, {"operations": request()["operations"][:1]}, cfg)
+    if phase == "recover":
+        record = c.apply(root, plan, cfg, out)
+        journal = Path(record["journal_path"])
+    original = doc.stat()
+
+    def refuse(*args):
+        raise PermissionError("attribute write denied")
+
+    def change_after_copy(*args):
+        copy_original(*args)
+        put(doc, name, b"concurrent")
+
+    with monkeypatch.context() as patch:
+        if copy_failure == "concurrent":
+            copy_original = c.copy_xattrs
+            patch.setattr(c, "copy_xattrs", change_after_copy)
+            error, message = ValueError, "concurrent modification"
+        elif copy_failure == "refused":
+            patch.setattr(file_xattrs, "_set", refuse)
+            error, message = PermissionError, "attribute write denied"
+        else:
+            patch.setattr(file_xattrs, "_set", lambda *args: None)
+            error, message = ValueError, "cannot preserve extended attributes"
+        with pytest.raises(error, match=message):
+            if phase == "apply":
+                c.apply(root, plan, cfg, out)
+            else:
+                c.recover(root, journal, cfg)
+
+    live_value = b"concurrent" if copy_failure == "concurrent" else b"before"
+    assert doc.stat().st_ino == original.st_ino
+    assert doc.read_bytes() == side + b"\r\ntwo\r\n"
+    assert get(doc, name) == live_value
+    assert not list(root.glob(".fifan-*"))
+    restored = c.recover(root, next(out.glob("*.json")), cfg)
+    assert restored["status"] == "recovered"
+    assert doc.read_bytes() == b"one\r\ntwo\r\n"
+    assert get(doc, name) == live_value
 
 
 @pytest.mark.parametrize("path", ["../x", "/tmp/x", ".git/config", ".venv/x", "private/x", "docs/../x"])

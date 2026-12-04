@@ -65,13 +65,37 @@ def _implementation(value):
     raise DirectoryError('DIRECTORY_FORMAT_UNSUPPORTED')
 
 
+def _compact_workflow_output(value, output, limit):
+    from .reading import _json, _redact
+    summary = {'status': value['status'], 'batch_count': len(value['batch_summary']),
+               'output_truncated': True, 'state': value['state'], 'workflow_path': value['workflow_path'],
+               'restore_entry': value['restore_entry']}
+    if value.get('reason_code'):
+        summary['reason_code'] = value['reason_code']
+    if output:
+        summary['full_output_path'] = str(Path(output).expanduser().absolute())
+    for name in ('restore_entry', 'reason_code', 'state', 'full_output_path', 'workflow_path'):
+        rendered = _json(_redact(summary))
+        if len(rendered.encode('utf-8')) <= limit:
+            return rendered
+        summary.pop(name, None)
+    # At the minimum budget an absolute path may not fit. The ID locates
+    # workflow-<id>/workflow.json under the original records directory.
+    summary['operation_id'] = value['operation_id']
+    return _json(summary)
+
+
 def _output(profile, args, value):
     from .cli import output_file
     from .reading import bounded_json, _redact
     import json
     if args.output:
         output_file(args.output, json.dumps(_redact(value), ensure_ascii=False, indent=2), profile.root)
-    print(bounded_json(value, min(args.max_output_bytes, profile.budgets['max_output_bytes'])), end='')
+    limit = min(args.max_output_bytes, profile.budgets['max_output_bytes'])
+    rendered = bounded_json(value, limit)
+    if 'batch_summary' in value and json.loads(rendered).get('output_truncated'):
+        rendered = _compact_workflow_output(value, args.output, limit)
+    print(rendered, end='')
     if value.get('status') == 'Blocked':
         return 2
     return 1 if value.get('status') == 'Failed' else 0

@@ -83,6 +83,66 @@ def test_hardlinks_count_once_across_domains(tmp_path):
     assert result['storage']['items'][2]['duplicate_of'] == 'a.md'
 
 
+def test_storage_aggregate_must_match_unique_observations_from_all_roles(tmp_path):
+    root, outside = tmp_path / 'project', tmp_path / 'records'
+    root.mkdir()
+    outside.mkdir()
+    config = fixture(root)
+    os.link(root / 'a.md', root / 'old.md')
+    (root / 'new.md').write_bytes(b'new')
+    (outside / 'receipt').write_bytes(b'12345')
+    declared = request(reused_archives=['old.md'], new_archives=['new.md'], external_roots=[str(outside)],
+                       external_records=[{'root': str(outside), 'path': 'receipt'}])
+    before = measure(root, config, declared)
+    assert before['storage']['bytes'] == 29 + 3 + 5
+    after = copy.deepcopy(before)
+    after['storage']['bytes'] -= 1
+    result = evaluate(before, after, 'storage')
+    assert result['goal_result'] == 'Unknown' and result['after_bytes'] is None and result['reduction_bytes'] is None
+    assert after['storage']['bytes'] == before['storage']['bytes'] - 1
+    conflict = copy.deepcopy(before)
+    conflict['domains']['reused_archives']['items'][0]['sha256'] = '0' * 64
+    assert evaluate(before, conflict, 'storage')['goal_result'] == 'Unknown'
+    (outside / 'receipt').write_bytes(b'1')
+    shortened = measure(root, config, declared)
+    result = evaluate(before, shortened, 'storage')
+    assert result['goal_result'] == 'Passed' and result['reduction_bytes'] == 4
+
+
+def test_active_paths_and_storage_count_hardlinks_with_different_units(tmp_path):
+    a, b = tmp_path / 'a.md', tmp_path / 'b.md'
+    for path in (a, b):
+        path.write_bytes(b'x' * 100)
+    config = load_config(tmp_path)
+    before = measure(tmp_path, config, request())
+    b.unlink()
+    os.link(a, b)
+    linked = measure(tmp_path, config, request())
+    assert linked['domains']['active']['bytes'] == linked['domains']['active']['observed_bytes'] == 200
+    assert linked['storage']['bytes'] == 100
+    body = evaluate(before, linked, 'body-slim')
+    assert body['goal_result'] == 'Failed' and body['before_bytes'] == body['after_bytes'] == 200
+    assert body['deltas']['active']['delta_bytes'] == 0 and all(f['delta_bytes'] == 0 for f in body['files'])
+    storage = evaluate(before, linked, 'storage')
+    assert storage['goal_result'] == 'Passed' and storage['reduction_bytes'] == 100
+
+    # Native v1 receipts contain both observations even when their aggregate
+    # used the old inode-based unit. Original evidence must stay untouched.
+    legacy = copy.deepcopy(linked)
+    legacy['domains']['active'].update(bytes=100, observed_bytes=100)
+    assert evaluate(before, legacy, 'body-slim')['goal_result'] == 'Failed'
+    assert evaluate(before, legacy, 'storage')['reduction_bytes'] == 100
+    a.write_bytes(b'x' * 60)
+    shortened = measure(tmp_path, config, request())
+    result = evaluate(legacy, shortened, {'kind': 'body-slim', 'each_file': True, 'minimum_reduction_bytes': 80})
+    assert result['goal_result'] == 'Passed' and result['reduction_bytes'] == 80
+    assert legacy['domains']['active']['bytes'] == 100
+    for update in ({'bytes': 50}, {'path': 'a.md'}, {'sha256': None}):
+        incomplete = copy.deepcopy(legacy)
+        incomplete['domains']['active']['items'][1].update(update)
+        assert evaluate(incomplete, shortened, 'body-slim')['goal_result'] == 'Unknown'
+
+
 def test_explicit_external_record_root_secure_read_and_location(tmp_path):
     root, outside = tmp_path / 'project', tmp_path / 'records'
     root.mkdir()

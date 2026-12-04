@@ -15,9 +15,12 @@ from .project import load_config, project_root, read_bytes, strict_json
 from .reporting import redacted, render
 
 
-def input_json(path):
+def input_json(path, *, outside=None):
     path = Path(path).expanduser().absolute()
-    value = strict_json(read_bytes(path.parent.resolve(strict=True), path.name, 16 * 1024 * 1024))
+    parent = path.parent.resolve(strict=True)
+    if outside is not None and any(directory.samefile(outside) for directory in (parent, *parent.parents)):
+        raise ValueError("comparison materials must be outside the inspected project")
+    value = strict_json(read_bytes(parent, path.name, 16 * 1024 * 1024))
     changes._reject_cleanup_material(value)
     return value
 
@@ -136,6 +139,7 @@ def parser():
             cmd.add_argument("--lines")
             cmd.add_argument("--section-id")
         elif name == "compare":
+            cmd.add_argument("--max-seconds", type=int, help="Match the baseline time budget when checking a plan")
             cmd.add_argument("--before", required=True)
             pair = cmd.add_mutually_exclusive_group(required=True)
             pair.add_argument("--after")
@@ -264,10 +268,23 @@ def main(argv=None):
         if args.command == 'session':
             from . import sessions
             if args.action == 'recover':
-                value = sessions.recover(root, config, args.session, input_json(args.recovery_plan))
+                value = sessions.recover(root, config, args.session, input_json(args.recovery_plan),
+                                         output=args.output, recovery_plan_path=args.recovery_plan)
             else:
                 function = {'report': sessions.report, 'verify': sessions.verify, 'recovery-preview': sessions.recovery_preview}[args.action]
                 value = function(root, config, args.session)
+                sessions.check_session_output(root, args.output, value['references'])
+                if args.action == 'recovery-preview':
+                    value = sessions.cli_recovery_plan(value)
+                    if args.output:
+                        from .reading import _redact, bounded_json
+                        display = bounded_json(value, args.max_output_bytes)
+                        content = json.dumps(_redact(value), ensure_ascii=False, indent=2)
+                        if len(content.encode('utf-8')) > 16 * 1024 * 1024:
+                            raise ValueError('recovery plan exceeds input budget')
+                        output_file(args.output, content, root)
+                        print(display, end='')
+                        return 0
             emit_result(value, args, root)
             return 1 if value.get('status') in ('Failed', 'Blocked') or args.action in ('verify', 'recover') and value.get('status') != 'Passed' else 0
         if args.command == "report":
@@ -306,12 +323,31 @@ def main(argv=None):
         if args.command == "compare":
             from .comparison import compare_reports
             from .reading import bounded_json
-            before = input_json(args.before)
+            before = input_json(args.before, outside=root)
             if args.plan:
-                proposed = changes.overlay(root, input_json(args.plan), config)
-                after = run(root, files=args.files, task_profile=args.task_profile, reference_bodies=args.reference_bodies, historical_roots=args.historical_roots, checks=before.get("checks"), overlay=proposed)
+                from .diagnostics import DiagnosticError
+                from .engine import report_binding, run_configured
+                from .preview_policy import preview_read_scope
+                from .scope import task_config
+
+                if not isinstance(before, dict) or before.get("root") != str(root):
+                    raise DiagnosticError("REPORT_BINDING_MISMATCH", "comparison project mismatch")
+                scoped = task_config(root, config, files=args.files, profile=args.task_profile,
+                                     reference_bodies=args.reference_bodies, historical_roots=args.historical_roots,
+                                     max_seconds=args.max_seconds)
+                inventory = before.get("mode") == "inventory"
+                checks = before.get("checks")
+                declared_checks = scoped.get("_task", {}).get("checks")
+                expected = report_binding(root, scoped, inventory=inventory, checks=checks)
+                if (any(before.get(key) != value for key, value in expected.items())
+                        or declared_checks and declared_checks != checks):
+                    raise DiagnosticError("REPORT_BINDING_MISMATCH", "baseline requires matching scope and configuration")
+                plan = input_json(args.plan, outside=root)
+                with preview_read_scope(root, scoped) as policy:
+                    proposed = changes.overlay(root, plan, config, task_config=scoped)
+                    after = run_configured(root, scoped, inventory=inventory, checks=checks, overlay=proposed, read_policy=policy)
             else:
-                after = input_json(args.after)
+                after = input_json(args.after, outside=root)
                 if before.get("root") != str(root) or after.get("root") != str(root):
                     raise ValueError("comparison project mismatch")
             value = compare_reports(before, after)
@@ -348,9 +384,10 @@ def main(argv=None):
             else:
                 print(text, end="")
             if args.state:
-                state = redacted({k: v for k, v in report.items() if k != "files"})
+                state = redacted({k: v for k, v in report.items() if k not in ("files", "anchors")})
                 # File-map keys are identities, not secret-bearing config keys.
-                # Values contain size/time/hash metadata only, never file bodies.
+                # Both indices contain only metadata and hashes, including hashed anchor IDs.
+                state["anchors"] = report["anchors"]
                 state["files"] = report["files"]
                 output_file(args.state, json.dumps(state, ensure_ascii=True), root)
             return 1 if report["has_failures"] else 0

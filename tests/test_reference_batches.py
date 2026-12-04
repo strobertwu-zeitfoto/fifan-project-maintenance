@@ -8,7 +8,7 @@ from fifan_maintenance import cleanup_policy as cp
 from fifan_maintenance import cleanup_operations as co
 from fifan_maintenance import directory_common as dc
 from fifan_maintenance import directory_archive as da
-from fifan_maintenance.directory_census import _References, impact
+from fifan_maintenance.directory_census import _References, _Walk, impact
 from fifan_maintenance.reference_batches import advance, estimate
 from test_cleanup_policy import fixture as cleanup_fixture
 from test_directory_census import archive_fixture
@@ -58,6 +58,31 @@ def test_metadata_estimate_no_body_reads_and_complete_batches_match_legacy(tmp_p
     data['budgets']['max_reference_bytes'] = 64
     data['budgets']['max_reference_files'] = 1
     assert cp.qualify(cp.load_profile(profile.root, profile.config, data), request)['status'] == 'Unknown'
+
+
+@pytest.mark.parametrize('max_entries', [25, 37, 38])
+def test_estimate_and_advance_preflight_the_same_metadata_budget(tmp_path, monkeypatch, max_entries):
+    profile, request, _, _ = batched_cleanup(tmp_path)
+    data = deepcopy(profile.data)
+    data['budgets']['max_entries'] = max_entries
+    profile = cp.load_profile(profile.root, profile.config, data)
+    # Both inventories need 12 entries each. The seven references reserve two more each.
+    if max_entries == 38:
+        predicted = estimate(*reader_for(profile, request))
+        receipt = advance(*reader_for(profile, request), max_batches=None)
+        assert predicted['status'] == receipt['status'] == 'Passed'
+        assert predicted['reference_files'] == receipt['usage']['parsed_files'] == 7
+        return
+
+    def forbidden(*args, **kwargs):
+        pytest.fail('insufficient metadata budget must stop before a reference body is read')
+
+    monkeypatch.setattr(_References, 'read', forbidden)
+    monkeypatch.setattr(dc, 'stream_reference_hash', forbidden)
+    for action in (estimate, advance):
+        with pytest.raises(dc.DirectoryError) as error:
+            action(*reader_for(profile, request))
+        assert error.value.reason_code == 'BUDGET_EXHAUSTED'
 
 
 def test_interrupted_resume_reuses_parse_but_freshly_hashes_same_session(tmp_path, monkeypatch):
@@ -148,6 +173,41 @@ def test_new_reference_during_batch_scan_rejected(tmp_path, monkeypatch):
     with pytest.raises(dc.DirectoryError) as error:
         advance(reader, roots, max_batches=20)
     assert error.value.reason_code == 'SOURCE_CHANGED'
+
+
+def test_final_inventory_stops_at_remaining_metadata_budget_when_directory_grows(tmp_path, monkeypatch):
+    profile, request, _, _ = batched_cleanup(tmp_path)
+    data = deepcopy(profile.data)
+    data['budgets']['max_entries'] = 40
+    profile = cp.load_profile(profile.root, profile.config, data)
+    reader, roots = reader_for(profile, request)
+    assert estimate(reader, roots)['reference_files'] == 7
+
+    walked = {}
+    added = False
+    original_charge = _Walk.charge
+    original_read = _References.read
+
+    def charge(walk):
+        original_charge(walk)
+        walked[walk] = walk.work_entries
+
+    def read(batch, path):
+        nonlocal added
+        value = original_read(batch, path)
+        if not added:
+            for index in range(20):
+                (profile.root / 'current' / f'added-{index}.txt').write_text('new retained source')
+            added = True
+        return value
+
+    monkeypatch.setattr(_Walk, 'charge', charge)
+    monkeypatch.setattr(_References, 'read', read)
+    with pytest.raises(dc.DirectoryError) as error:
+        advance(reader, roots, max_batches=None)
+    assert list(walked.values()) == [12, *([2] * 7), 14]
+    assert sum(walked.values()) == profile.budgets['max_entries']
+    assert error.value.reason_code == 'BUDGET_EXHAUSTED'
 
 
 def test_preview_apply_restore_use_fresh_complete_batches_and_detect_new_consumer(tmp_path):

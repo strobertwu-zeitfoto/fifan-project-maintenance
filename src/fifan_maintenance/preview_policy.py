@@ -306,6 +306,24 @@ class _ReadScope:
         self.files = set()
         self.read_bytes = self.primary_bytes = self.reference_bytes = 0
 
+    def remaining_seconds(self):
+        return max(0, self.limits['max_seconds'] - (time.monotonic() - self.started))
+
+    def worker_state(self):
+        # Workers are serial. Each starts from the last confirmed allowance,
+        # counting repeated physical reads but charging each file name once.
+        return {'files': sorted(self.files), 'read_bytes': self.read_bytes,
+                'limits': self.limits, 'remaining_seconds': self.remaining_seconds()}
+
+    def resume_worker(self, state):
+        self.files = set(state['files'])
+        self.read_bytes = state['read_bytes']
+        self.limits = {**state['limits'], 'max_seconds': state['remaining_seconds']}
+
+    def accept_worker_usage(self, usage):
+        self.files.update(usage['new_files'])
+        self.read_bytes += usage['bytes']
+
 
 @contextmanager
 def preview_read_scope(root, task_config):
@@ -326,12 +344,12 @@ def authorize_read(root, rel, size):
     policy = _ACTIVE.get()
     if policy is None:
         return False
-    try:
-        actual_root = Path(root).resolve(strict=True)
-    except (OSError, RuntimeError):
-        return False
-    if actual_root != policy.context.root:
-        return False
+    if Path(root) != policy.context.root:
+        try:
+            if Path(root).resolve(strict=True) != policy.context.root:
+                return False
+        except (OSError, RuntimeError):
+            return False
     if type(size) is not int or size < 0:
         _fail('INVALID_INPUT')
     _path(policy.context, rel)

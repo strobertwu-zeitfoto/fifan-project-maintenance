@@ -489,3 +489,171 @@ def test_identical_replace_session_terminal_and_repeat_recovery(case):
     assert s.recover(root, cfg, path, preview)['completion'] == 'all_recovered'
     assert s.verify(root, cfg, path)['status'] == 'Passed'
     assert s.recover(root, cfg, path, s.recovery_preview(root, cfg, path))['restored'] == []
+
+
+def session_cli(root, action, path, *options):
+    import subprocess
+    import sys
+    return subprocess.run([sys.executable, '-B', '-m', 'fifan_maintenance.cli', 'session', action,
+                           '--project', str(root), '--session', str(path), *map(str, options)],
+                          capture_output=True, text=True)
+
+
+def test_cli_saved_recovery_plan_redacts_paths_and_round_trips(case):
+    from fifan_maintenance.project import load_config
+    root, out, _ = case
+    cfg = load_config(root)
+    (root / 'docs').mkdir()
+    paths = ['docs/password-policy.md', 'docs/token=fixture-sensitive.md']
+    for rel in paths:
+        (root / rel).write_text('private body')
+    operations = [{'type': 'replace', 'path': rel, 'old': 'private body', 'new': 'revised body'} for rel in paths]
+    rec = c.apply(root, c.preview(root, {'operations': operations}, cfg), cfg, out)
+    path = manifest(case, [rec])
+    saved = out / 'recovery.json'
+    result = session_cli(root, 'recovery-preview', path, '--output', saved, '--max-output-bytes', '128')
+    assert result.returncode == 0, result.stderr
+    assert len(result.stdout.encode()) <= 128 and json.loads(result.stdout)['output_truncated']
+    artifact = saved.read_text()
+    assert 'fixture-sensitive' not in artifact and 'private body' not in artifact and 'revised body' not in artifact
+    plan = json.loads(artifact)
+    displayed = session_cli(root, 'recovery-preview', path)
+    assert displayed.returncode == 0 and json.loads(displayed.stdout) == plan
+    assert 'fixture-sensitive' not in displayed.stdout
+    original_op = next(op for op in plan['steps'][0]['operations'] if op['operation'] == 0)
+    assert original_op['path'] == paths[0]
+    # Preserve the fingerprint but alter one displayed field; no write may start.
+    original_op['operation'] = False
+    saved.write_text(json.dumps(plan))
+    before = Path(rec['journal_path']).read_bytes()
+    assert session_cli(root, 'recover', path, '--recovery-plan', saved).returncode != 0
+    assert Path(rec['journal_path']).read_bytes() == before
+    assert all((root / rel).read_text() == 'revised body' for rel in paths)
+    saved.write_text(artifact)
+    result = session_cli(root, 'recover', path, '--recovery-plan', saved)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)['completion'] == 'all_recovered'
+    assert all((root / rel).read_text() == 'private body' for rel in paths)
+
+
+@pytest.mark.parametrize('interference', ['none', 'earlier-undo', 'unrelated-file', 'replacement-directory', 'unowned-directory'])
+def test_cli_recovery_reuses_only_vacated_owned_directory(case, interference):
+    from fifan_maintenance.project import load_config
+    root, out, _ = case
+    cfg = load_config(root)
+    (root / 'notes').write_text('original notes')
+    (root / 'draft.md').write_text('draft')
+    def move(source, destination):
+        op = {'type': 'move', 'path': source, 'destination': destination}
+        return c.apply(root, c.preview(root, {'operations': [op]}, cfg), cfg, out)
+    first = move('notes', 'old-notes')
+    if interference == 'unowned-directory':
+        (root / 'notes').mkdir()
+    dest = 'notes/draft.md' if interference == 'earlier-undo' else 'notes/nested/draft.md'
+    second = move('draft.md', dest)
+    path = manifest(case, [first, second])
+    saved = out / 'recovery.json'
+    journal_bytes = {Path(r['journal_path']): Path(r['journal_path']).read_bytes() for r in (first, second)}
+    preview = session_cli(root, 'recovery-preview', path, '--output', saved)
+    if interference != 'unowned-directory':
+        assert preview.returncode == 0, preview.stderr
+    if interference == 'unrelated-file':
+        (root / 'notes/nested/foreign.md').write_text('keep this')
+    elif interference == 'replacement-directory':
+        (root / 'notes').rename(root / 'original-dir')
+        (root / 'notes').mkdir()
+        (root / 'original-dir/nested').rename(root / 'notes/nested')
+    if interference == 'earlier-undo':
+        c.recover(root, Path(second['journal_path']), cfg)
+        assert session_cli(root, 'recover', path, '--recovery-plan', saved).returncode != 0
+        assert session_cli(root, 'recovery-preview', path, '--output', saved).returncode == 0
+    elif interference != 'none':
+        assert session_cli(root, 'recovery-preview', path).returncode != 0
+        if saved.exists():
+            assert session_cli(root, 'recover', path, '--recovery-plan', saved).returncode != 0
+        assert all(p.read_bytes() == before for p, before in journal_bytes.items())
+        assert (root / 'old-notes').read_text() == 'original notes'
+        assert (root / 'notes/nested/draft.md').read_text() == 'draft'
+        if interference == 'unrelated-file':
+            assert (root / 'notes/nested/foreign.md').read_text() == 'keep this'
+        return
+    assert session_cli(root, 'recover', path, '--recovery-plan', saved).returncode == 0
+    assert (root / 'notes').read_text() == 'original notes'
+    assert (root / 'draft.md').read_text() == 'draft'
+    assert not (root / 'old-notes').exists()
+    assert session_cli(root, 'recovery-preview', path, '--output', saved).returncode == 0
+    repeated = session_cli(root, 'recover', path, '--recovery-plan', saved)
+    assert repeated.returncode == 0 and json.loads(repeated.stdout)['restored'] == []
+
+
+def test_cli_session_preserves_other_files_in_owned_directory(case):
+    from fifan_maintenance.project import load_config
+    root, out, _ = case
+    cfg = load_config(root)
+    op = {'type': 'move', 'path': 'a.md', 'destination': 'archive/a.md'}
+    record = c.apply(root, c.preview(root, {'operations': [op]}, cfg), cfg, out)
+    (root / 'archive/keep').write_text('keep')
+    path = manifest(case, [record])
+    # An exact pre-v2 plan remains valid. The current journal still owns rollback.
+    saved = out / 'old-plan.json'
+    saved.write_text(json.dumps(s.recovery_preview(root, cfg, path)))
+    result = session_cli(root, 'recover', path, '--recovery-plan', saved)
+    assert result.returncode == 0 and json.loads(result.stdout)['completion'] == 'all_recovered'
+    assert (root / 'archive/keep').read_text() == 'keep'
+    assert (root / 'a.md').read_text() == 'one long body'
+    assert not (root / 'archive/a.md').exists()
+
+
+def test_cli_restored_child_prevents_namespace_reuse(case):
+    from fifan_maintenance.project import load_config
+    root, out, _ = case
+    cfg = load_config(root)
+    (root / 'notes').write_text('original notes')
+    def move(source, dest):
+        op = {'type': 'move', 'path': source, 'destination': dest}
+        return c.apply(root, c.preview(root, {'operations': [op]}, cfg), cfg, out)
+    first = move('notes', 'old-notes')
+    second = move('a.md', 'notes/draft')
+    (root / 'notes/keep').write_text('other work')
+    third = move('notes/keep', 'relocated')
+    path = manifest(case, [first, second, third])
+    journals = {Path(r['journal_path']): Path(r['journal_path']).read_bytes() for r in (first, second, third)}
+    assert session_cli(root, 'recovery-preview', path).returncode != 0
+    assert all(p.read_bytes() == before for p, before in journals.items())
+    assert (root / 'relocated').read_text() == 'other work'
+    assert (root / 'notes/draft').read_text() == 'one long body'
+
+
+@pytest.mark.parametrize('action', ['recovery-preview', 'report', 'verify', 'recover'])
+def test_session_cli_outputs_preserve_every_bound_input(case, action):
+    from fifan_maintenance.project import load_config
+    root, out, _ = case
+    record = apply((root, out, load_config(root)), 'one', 'two')
+    journal = Path(record['journal_path'])
+    path = manifest(case, [record])
+    report, profile = out / 'evidence.json', out / 'profile.json'
+    report.write_text(json.dumps({'root': str(root), 'checks': ['documents']}))
+    profile.write_text(json.dumps({'schema_version': 1, 'sources': ['a.md']}))
+    manifest_data = json.loads(path.read_text())
+    manifest_data.update(reports=[str(report)], profiles=[{'path': str(profile), 'root': str(root)}])
+    path.write_text(json.dumps(manifest_data))
+    saved = out / 'recovery.json'
+    assert session_cli(root, 'recovery-preview', path, '--output', saved).returncode == 0
+    alias = out / 'journal-alias.json'
+    os.link(journal, alias)
+    originals = {p: p.read_bytes() for p in (path, journal, report, profile, alias, saved)}
+    options = ['--recovery-plan', saved] if action == 'recover' else []
+    for target in (path, journal, report, profile, alias, path.with_name('SESSION.json'), *([saved] if options else [])):
+        result = session_cli(root, action, path, *options, '--output', target)
+        assert result.returncode != 0, (action, target.name)
+        assert json.loads(result.stderr)['reason_code'] == 'OUTPUT_INPUT_CONFLICT'
+        assert all(p.read_bytes() == body for p, body in originals.items())
+        assert (root / 'a.md').read_text() == 'two long body'
+    output = out / 'replaceable-result.json'
+    output.write_text('old output')
+    assert session_cli(root, action, path, *options, '--output', output).returncode == 0
+    assert json.loads(output.read_text())['status'] == 'Passed'
+    if action != 'recover':
+        plan = output if action == 'recovery-preview' else saved
+        assert session_cli(root, 'recover', path, '--recovery-plan', plan).returncode == 0
+    assert (root / 'a.md').read_text() == 'one long body'

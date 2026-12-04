@@ -148,7 +148,7 @@ def _headings(text, check=None):
         return False
     parser.block.ruler.before('code', 'read_budget', block_budget)
     parser.inline.ruler.before('text', 'read_budget', inline_budget)
-    tokens = parser.parse(text)
+    tokens = parser.parse(text.removeprefix('\ufeff'))
     check()
     headings = []
     counts, used = {}, set()
@@ -327,7 +327,7 @@ def read_document(root, config, file, *, outline=False, heading=None, cursor=Non
             return _output_page({**base, 'headings': items[position:stop], 'heading_total': len(items), 'heading_source_total': len(selected_headings), 'excluded_heading_count': len(selected_headings) - len(items), 'sent_headings': stop - position,
                     'remaining_headings': len(items) - stop, 'next_cursor': None if complete else _cursor(binding, mode, stop),
                     'status': 'Passed' if complete else 'Unknown', 'complete': complete})
-        low, high = position, len(items)
+        final_stop = len(items)
     else:
         selected_text = select_view(text, file, declarations) if view is None and heading is None and lines is None and section_id is None else raw[start:end].decode('utf-8')
         display = _display(selected_text).encode('utf-8')
@@ -346,7 +346,17 @@ def read_document(root, config, file, *, outline=False, heading=None, cursor=Non
                     'sent_display_bytes': actual - position, 'remaining_display_bytes': len(display) - actual,
                     'next_cursor': None if complete else _cursor(binding, mode, actual),
                     'status': 'Passed' if complete else 'Unknown', 'complete': complete})
-        low, high = position, min(len(display), position + max_output_bytes)
+        final_stop = len(display)
+    low, high = position, min(final_stop, position + max_output_bytes)
+    # A complete page drops the cursor, so its envelope may be smaller than
+    # a page with slightly less content. Probe it before searching partial pages.
+    if high == final_stop:
+        check()
+        final = page(final_stop)
+        if final['output_bytes'] <= max_output_bytes:
+            check()
+            return _redact(final)
+        high -= 1
     # Fit the entire JSON envelope, including cursor and escaping overhead.
     best = page(position)
     while low <= high:

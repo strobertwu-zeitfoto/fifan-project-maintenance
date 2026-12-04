@@ -72,6 +72,73 @@ class DocumentsTests(unittest.TestCase):
         codes = {f.code for f in links.run(self.ctx)}
         self.assertEqual({"missing-target", "missing-anchor"}, codes)
 
+    def test_html_base_resolves_relative_links_bom_anchors_and_directory_targets(self):
+        self.ctx.put('web/index.html', "<title><base href='wrong/'></title>\n"
+                     "<template><base href='ignored/'></template>\n"
+                     "<base target='_blank'><base href='../docs/'><base href='wrong/'>\n"
+                     "<a href='guide.md#intro'>guide</a><a href='folder/'>directory</a>\n"
+                     "<a href='guide.md/#intro'>file with trailing slash</a>\n"
+                     "<a href='https://example.invalid/'>external</a>")
+        self.ctx.put('docs/guide.md', '\ufeff# Intro\r\n')
+        self.ctx.put('docs/folder/entry.txt', 'contents')
+        self.ctx.config['_task'] = {'sources': ['web/index.html'], 'reference_bodies': ['docs/guide.md']}
+        found = links.run(self.ctx)
+        self.assertEqual([('missing-target', 'Failed'), ('external-offline', 'Not run')],
+                         [(item.code, item.status) for item in found])
+        self.assertEqual('docs/guide.md', found[0].evidence['resolved_target'])
+        self.assertEqual(['web/index.html', 'docs/guide.md'], self.ctx.reads)
+        domains = self.ctx.observations['coverage_domains']
+        self.assertEqual(3, domains['local_targets']['checked'])
+        self.assertEqual(1, domains['local_anchors']['checked'])
+        self.assertEqual(['ANCHOR_TARGET_MISSING'], domains['local_anchors']['unknown_reasons'])
+
+    def test_html_base_file_preserves_whole_document_resolution_through_a_view(self):
+        self.ctx.put('index.html', "<base href='docs/guide.html'>\r\n"
+                     "<a href='#part'>fragment</a>\r\n"
+                     "<a href='other.html'>relative</a>\r\n")
+        self.ctx.put('docs/guide.html', '<div id="part">target</div>')
+        self.ctx.put('docs/other.html', 'other')
+        self.ctx.config['_task'] = {'sources': ['index.html'], 'reference_bodies': ['docs/guide.html'],
+                                    'views': [{'name': 'old', 'path': 'index.html', 'kind': 'historical',
+                                               'start_line': 1, 'end_line': 1}]}
+        self.assertEqual([], links.run(self.ctx))
+        self.assertEqual(['index.html', 'docs/guide.html'], self.ctx.reads)
+
+    def test_explicit_empty_html_navigation_checks_the_base_target(self):
+        self.ctx.put('index.html', '<base href="docs/landing.html">\n'
+                     '<a href="">empty</a><area href><a>omitted</a><img src=""><link href="">')
+        self.ctx.config['_task'] = {'sources': ['index.html'], 'reference_bodies': []}
+        found = links.run(self.ctx)
+        self.assertEqual([('missing-target', '', 'docs/landing.html')] * 2,
+                         [(item.code, item.evidence['target'], item.evidence['normalized_target']) for item in found])
+        self.assertEqual(['index.html'], self.ctx.reads)
+
+        self.ctx.put('docs/landing.html', 'landing page')
+        self.ctx.reads.clear()
+        self.assertEqual([], links.run(self.ctx))
+        self.assertEqual(2, self.ctx.observations['coverage_domains']['local_targets']['checked'])
+        self.assertEqual(['index.html'], self.ctx.reads)
+
+        self.ctx.put('index.html', '<base href=""><a href="">self</a><a>omitted</a><img src="">')
+        self.assertEqual([], links.run(self.ctx))
+        self.assertEqual(1, self.ctx.observations['coverage_domains']['local_targets']['checked'])
+
+    def test_unsupported_html_base_leaves_links_unknown_without_fallback_reads(self):
+        self.ctx.put('guide.md', '# Intro')
+        self.ctx.config['_task'] = {'sources': ['index.html'], 'reference_bodies': ['guide.md']}
+        for base in ('https://example.invalid/docs/', '/docs/', 'docs%2F', 'docs/?query=yes', 'broken%zz/'):
+            with self.subTest(base=base):
+                self.ctx.put('index.html', f"<base href='{base}'><a href='guide.md#intro'>guide</a>"
+                             "<a href='https://example.invalid/'>external</a>")
+                self.ctx.reads.clear()
+                found = links.run(self.ctx)
+                self.assertEqual([('html-base-unknown', 'Unknown'), ('external-offline', 'Not run')],
+                                 [(item.code, item.status) for item in found])
+                self.assertEqual(['index.html'], self.ctx.reads)
+                for domain in self.ctx.observations['coverage_domains'].values():
+                    self.assertFalse(domain['complete'])
+                    self.assertEqual(0, domain['checked'])
+
     def test_source_unchanged_target_changes(self):
         self.ctx.put("a.md", "[b](b.md#old)")
         self.ctx.put("b.md", "# old")

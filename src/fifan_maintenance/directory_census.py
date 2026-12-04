@@ -509,7 +509,8 @@ def _scan_text(reader, path, source, text, *, json_strings=True, dynamics=True):
     if path not in reader.links:
         # Shared parser does not execute plugins or render project content.
         from .adapters.markdown import parse
-        reader.links[path] = parse(text) if path.lower().endswith(('.md', '.markdown', '.html', '.htm')) else None
+        html_document = path.lower().endswith(('.html', '.htm'))
+        reader.links[path] = parse(text, html_document=html_document) if html_document or path.lower().endswith(('.md', '.markdown')) else None
     parsed = reader.links[path]
     if time.monotonic() - reader.walk.started >= reader.profile.budgets['max_seconds']:
         return [], [{'path': path, 'reason_code': 'BUDGET_EXHAUSTED'}]
@@ -523,7 +524,7 @@ def _scan_text(reader, path, source, text, *, json_strings=True, dynamics=True):
     if parsed is not None:
         for link in parsed.links:
             try:
-                url = urlsplit(link.target)
+                url = parsed.link_url(link.target)
             except ValueError:
                 if len(unknown) < 20:
                     unknown.append({'path': path, 'reason_code': 'REFERENCE_URL_UNKNOWN'})
@@ -536,7 +537,7 @@ def _scan_text(reader, path, source, text, *, json_strings=True, dynamics=True):
             elif decoded.startswith('/'):
                 continue
             else:
-                target = posixpath.normpath(posixpath.join(posixpath.dirname(path), decoded))
+                target = posixpath.normpath(posixpath.join(posixpath.dirname(path), decoded)) if decoded else path
             if _within(target, source):
                 record(link.line, 'local-link')
         if parsed.unsupported:
