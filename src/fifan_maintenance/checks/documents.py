@@ -20,7 +20,7 @@ def run(ctx):
         if record.size > options.get("large_bytes", 100_000):
             findings.append(Finding("documents", "large-document", "文档体量较大，仅为治理提示", path, status="Unknown", evidence={"bytes": record.size}))
         try:
-            doc = parse(ctx.read_text(path))
+            doc = ctx.parse_full_markdown(path) if getattr(ctx, "markdown_prefetch", None) is not None else parse(ctx.read_text(path))
         except (OSError, ValueError, UnicodeError) as exc:
             findings.append(Finding("documents", "read-error", "无法读取或解析文档", path, status="Unknown", evidence={"error": type(exc).__name__}))
             continue

@@ -18,7 +18,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from .file_xattrs import copy_xattrs
-from .inventory import protection_key
+from .inventory import excluded, protection_key
 
 VERSION = 1
 MAX_BYTES = 16 * 1024 * 1024
@@ -72,16 +72,17 @@ def _relative(rel, config):
     parts = rel.split("/")
     if any(p in ("", ".", "..") for p in parts) or Path(rel).is_absolute():
         raise ValueError("path escape or noncanonical path")
-    protected = [".git", ".venv", ".fifan-maintenance.json", *config.get("protected", [])]
-    comparison = protection_key(rel)
-    if any(part in (".git", ".venv", ".venv39", ".venv315", ".env") or part.startswith(".env.") for part in comparison.split('/')):
+    # Share the scanner's ancestor matching, but exclude remains read-only.
+    protected = [".fifan-maintenance.json", *config.get("protected", [])]
+    if excluded(rel, {"protected": protected}):
         raise ValueError("protected path")
+    # Preserve legacy full-path globs and literal directory names such as draft[1].
+    comparison = protection_key(rel)
+    ancestors = ["/".join(comparison.split("/")[:i]) for i in range(1, len(parts) + 1)]
     for pattern in protected:
         pattern = protection_key(pattern)
-        prefix = pattern.rstrip("/")
-        if prefix.endswith("/**"):
-            prefix = prefix[:-3]
-        if fnmatch.fnmatchcase(comparison, pattern) or comparison == prefix or comparison.startswith(prefix + "/"):
+        prefix = pattern.rstrip("/").removesuffix("/**")
+        if any(fnmatch.fnmatchcase(path, pattern) or path == prefix for path in ancestors):
             raise ValueError("protected path")
     return rel
 
@@ -216,6 +217,8 @@ def _check_operation_aliases(root, operations):
             key = protection_key(rel)
             if key in names and names[key] != rel:
                 raise ValueError("operation paths alias the same name")
+            if any(key.startswith(other + "/") or other.startswith(key + "/") for other in names):
+                raise ValueError("operation paths overlap as file and directory")
             names[key] = rel
             try:
                 with _parent(root, rel) as (fd, name):
@@ -626,7 +629,7 @@ def _verify(root: Path, record: dict, config: dict) -> dict:
     issues = []
     for index, op in enumerate(record["plan"]["operations"]):
         try:
-            state = _state(root, op, config, _owner(record, index))
+            state = _recovery_state(root, record, index, config)
             expected = "before" if record["status"] == "recovered" or index in record["restored"] else "after" if index in record["completed"] else "before"
             if state not in (expected, "both"):
                 issues.append({"operation": index, "state": state, "expected": expected})
@@ -644,6 +647,52 @@ def _verify(root: Path, record: dict, config: dict) -> dict:
             "operation_id": record["plan"]["operation_id"], "issues": issues}
 
 
+def _entry_stat(root, rel):
+    with _parent(root, rel) as (fd, name):
+        return os.stat(name, dir_fd=fd, follow_symlinks=False)
+
+
+def _legacy_move_blocked(root, record, dest):
+    """Match the actual blocker, not merely a case-folded path on another volume."""
+    ops = record["plan"]["operations"]
+    for index in record["completed"]:
+        earlier = ops[index].get("destination")
+        if not earlier:
+            continue
+        if protection_key(dest).startswith(protection_key(earlier) + "/"):
+            ancestor = "/".join(dest.split("/")[:len(earlier.split("/"))])
+            if _missing(root, ancestor) or _missing(root, earlier):
+                continue
+            info = _entry_stat(root, ancestor)
+            if stat.S_ISREG(info.st_mode) and os.path.samestat(info, _entry_stat(root, earlier)):
+                # A legacy journal records no identity for pre-existing subdirectories.
+                # Equal bytes in a replacement parent do not establish ownership.
+                parent = earlier.rpartition("/")[0]
+                if parent and not any(d["path"] == parent for d in record["created_dirs"]):
+                    raise ValueError("legacy move parent ownership unavailable")
+                return True
+        elif protection_key(earlier).startswith(protection_key(dest) + "/") and not _missing(root, dest):
+            info = _entry_stat(root, dest)
+            if stat.S_ISDIR(info.st_mode) and any(
+                    protection_key(d["path"]) == protection_key(dest)
+                    and (info.st_dev, info.st_ino) == (d["device"], d["inode"])
+                    for d in record["created_dirs"]):
+                return True
+    return False
+
+
+def _recovery_state(root, record, index, config):
+    """An old move blocked by this batch never published its own destination."""
+    op = record["plan"]["operations"][index]
+    if (_kind(op) == "move" and index not in record["completed"]
+            and _legacy_move_blocked(root, record, op["destination"])):
+        data, mode = _read(root, op["path"], config)
+        if (_hash(data), mode) != (op["before_sha256"], op["mode"]):
+            raise ValueError("blocked move source changed")
+        return "before"
+    return _state(root, op, config, _owner(record, index))
+
+
 def _recover(root: Path, record_path: Path, config: dict) -> dict:
     root = _root(root)
     path = Path(record_path).absolute()
@@ -656,9 +705,15 @@ def _recover(root: Path, record_path: Path, config: dict) -> dict:
     if str(path) != record["journal_path"]:
         raise ValueError("journal location changed")
     eligible = record["completed"] + ([] if record["intent"] is None else [record["intent"]])
+    # A replacement parent may contain a different file with identical bytes and mode.
+    for directory in record["created_dirs"]:
+        if not _missing(root, directory["path"]):
+            info = _entry_stat(root, directory["path"])
+            if not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != (directory["device"], directory["inode"]):
+                raise ValueError("created directory ownership changed")
     # Inspect every path before restoring any, including operations never started.
     for index, op in enumerate(record["plan"]["operations"]):
-        state = _state(root, op, config, _owner(record, index))
+        state = _recovery_state(root, record, index, config)
         if (index not in eligible or index in record["restored"]) and state not in ("before", "both"):
             raise ValueError("unstarted/restored file changed")
     if record["plan"]["version"] == 2:
@@ -672,7 +727,7 @@ def _recover(root: Path, record_path: Path, config: dict) -> dict:
         if index in record["restored"]:
             continue
         op = record["plan"]["operations"][index]
-        state = _state(root, op, config, _owner(record, index))
+        state = _recovery_state(root, record, index, config)
         if state == "after":
             if _kind(op) == "snapshot":
                 _unlink_owned(root, op["destination"], _owner(record, index))
@@ -684,7 +739,7 @@ def _recover(root: Path, record_path: Path, config: dict) -> dict:
             with _parent(root, op["destination"]) as (fd, name):
                 os.unlink(name, dir_fd=fd)
                 os.fsync(fd)
-        if _state(root, op, config, _owner(record, index)) not in ("before", "both"):
+        if _recovery_state(root, record, index, config) not in ("before", "both"):
             raise ValueError("restore verification failed")
         record["restored"].append(index)
         _save(path, record)

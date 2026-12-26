@@ -13,7 +13,7 @@ from . import __version__
 from .inventory import collect, file_coverage
 from .models import Context, Finding, FindingLimit, finding_budget
 from .project import fingerprint, identity, load_config, project_root
-from .worker import MODULES
+from .worker import MODULES, PAIRED_RESULT_LIMIT
 from .reporting import redacted
 from .process import run_bounded
 
@@ -31,7 +31,8 @@ def run(project, *, inventory=False, checks=None, max_seconds=None, files=None, 
 
 def report_binding(root, config, *, inventory, checks):
     from .scope import binding
-    selected = checks if checks is not None else (config.get("_task", {}).get("checks") or list(MODULES))
+    default_checks = [name for name in MODULES if name != "doc_contracts" or config.get("documentation_contracts")]
+    selected = checks if checks is not None else (config.get("_task", {}).get("checks") or default_checks)
     if not isinstance(selected, list) or any(not isinstance(name, str) or name not in MODULES for name in selected):
         raise ValueError("unsupported checks")
     hash_config = dict(config)
@@ -41,6 +42,22 @@ def report_binding(root, config, *, inventory, checks):
             "checks": selected, "mode": "inventory" if inventory else "check",
             "config_sha256": fingerprint(hash_config), **binding(config),
             "historical_sources": config.get("historical_sources", []), "anchor_encoding": "sha256"}
+
+
+def _paired_results(stdout, names):
+    results = {}
+    for name, line in zip(names, stdout.split(b"\n", len(names))[:-1]):
+        label, _, payload = line.partition(b"\t")
+        if label != name.encode("ascii"):
+            break
+        try:
+            data = json.loads(payload)
+        except ValueError:
+            break
+        if not isinstance(data, dict) or "read_bytes" not in data:
+            break
+        results[name] = data
+    return {name: results.get(name, {"error": "worker_incomplete"}) for name in names}
 
 
 def run_configured(root, config, *, inventory=False, checks=None, overlay=None, read_policy=None):
@@ -54,7 +71,11 @@ def run_configured(root, config, *, inventory=False, checks=None, overlay=None, 
         config["_overlay"] = {p: base64.b64encode(data).decode("ascii") if data is not None else None for p, data in overlay.items()}
     started = read_policy.started if read_policy else time.monotonic()
     inventory_config = {**config, "max_seconds": read_policy.remaining_seconds()} if read_policy else config
-    ctx = Context(root, {}, inventory_config, inventory)
+    markdown_pair = {"documents", "links"}
+    paired = (read_policy is None and not config.get("_task") and overlay is None
+              and sum(name in markdown_pair for name in selected) == 2
+              and any(set(selected[i:i + 2]) == markdown_pair for i in range(len(selected) - 1)))
+    ctx = Context(root, {}, inventory_config, inventory, markdown_prefetch={} if paired else None)
     worker_read_bytes = 0
     reference_read_bytes = 0
     reference_targets = set()
@@ -82,10 +103,19 @@ def run_configured(root, config, *, inventory=False, checks=None, overlay=None, 
     base_payload = json.dumps(worker_input).encode() if not (read_policy or config.get("_task")) else None
     env = {k: v for k, v in os.environ.items() if k in {"PATH", "SYSTEMROOT", "TMPDIR", "TEMP", "LANG", "LC_ALL"}}
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    for name in selected:
+    queued_results = {}
+    task_usage_unknown = False
+    for index, name in enumerate(selected):
+        pair = selected[index:index + 2] if paired and set(selected[index:index + 2]) == markdown_pair else ()
         check_started = time.monotonic()
         remaining = config["max_seconds"] - (time.monotonic() - started)
-        if remaining <= 0:
+        if task_usage_unknown:
+            findings.append(Finding(name, "read_budget_unknown", "前项读取用量未知，无法安全分配剩余预算", status="Not run"))
+            total_findings += 1
+            complete_counts[name + "/read_budget_unknown"] = 1
+            coverage.append({"check": name, "status": "Not run", "total": 0})
+            continue
+        if remaining <= 0 and name not in queued_results:
             findings.append(Finding(name, "time_budget", "本轮时间预算耗尽，未执行此项", status="Not run"))
             total_findings += 1
             complete_counts[name + "/time_budget"] = 1
@@ -101,23 +131,53 @@ def run_configured(root, config, *, inventory=False, checks=None, overlay=None, 
                 worker_input["config"] = worker_config
             if read_policy:
                 worker_input["read_policy"] = read_policy.worker_state()
-            payload = base_payload or json.dumps(worker_input).encode()
-            worker_in_flight = True
-            result = run_bounded([sys.executable, "-m", "fifan_maintenance.worker", name], input=payload, timeout=min(remaining, 15), env=env, cwd=str(Path(__file__).resolve().parents[2]))
-            if len(result.stdout) > 8 * 1024 * 1024:
-                raise ValueError("oversized check output")
-            data = json.loads(result.stdout)
-            if result.returncode or "error" in data:
-                raise ValueError("check worker failed")
+            if name in queued_results:
+                data = queued_results.pop(name)
+            else:
+                if pair:
+                    group_input = {**worker_input, "markdown_prefetch": ctx.markdown_prefetch}
+                    payload = json.dumps(group_input).encode()
+                    # Fall back to independent reads if the bounded worker transport would reject the group.
+                    if len(payload) > 16 * 1024 * 1024:
+                        pair = ()
+                if not pair:
+                    payload = base_payload or json.dumps(worker_input).encode()
+                worker_in_flight = True
+                command = ",".join(pair) if pair else name
+                limit = PAIRED_RESULT_LIMIT if pair else 8 * 1024 * 1024
+                try:
+                    result = run_bounded([sys.executable, "-m", "fifan_maintenance.worker", command],
+                                         input=payload, timeout=min(remaining, 30 if pair else 15), env=env,
+                                         cwd=str(Path(__file__).resolve().parents[2]),
+                                         **({"output_limit": limit} if pair else {}))
+                    stdout = result.stdout
+                except subprocess.TimeoutExpired as error:
+                    if not pair:
+                        raise
+                    stdout = error.stdout or b""
+                if len(stdout) > limit:
+                    raise ValueError("oversized check output")
+                if pair:
+                    queued_results = _paired_results(stdout, pair)
+                    data = queued_results.pop(name)
+                else:
+                    data = json.loads(stdout)
+                    if result.returncode or not isinstance(data, dict):
+                        raise ValueError("check worker failed")
+            used = data.get("read_bytes")
+            if config.get("_task") and (type(used) is not int or not 0 <= used <= remaining_bytes):
+                raise ValueError("task worker usage unavailable")
             if read_policy:
                 read_policy.accept_worker_usage(data["physical_io"])
-            worker_in_flight = False
-            worker_read_bytes += data.get("read_bytes", 0)
+            worker_read_bytes += used or 0
             reference_read_bytes += data.get("reference_bytes", 0)
+            worker_in_flight = False
+            if "error" in data:
+                raise ValueError("check worker failed")
             reference_targets.update(data.get("reference_targets", []))
             anchors.update(data.get("observations", {}).get("anchors", {}))
             coverage_domains.update(data.get("observations", {}).get("coverage_domains", {}))
-            stage_seconds[name] = round(time.monotonic() - check_started, 6)
+            stage_seconds[name] = data.get("seconds", round(time.monotonic() - check_started, 6))
             items = [Finding(**f) for f in data["findings"]]
             findings.extend(items)
             state = data["status"]
@@ -135,11 +195,15 @@ def run_configured(root, config, *, inventory=False, checks=None, overlay=None, 
                 complete_counts[name + "/findings_limited"] = 1
                 total_findings += 1
         except (subprocess.TimeoutExpired, OSError, ValueError, TypeError, KeyError) as error:
+            if pair and worker_in_flight:
+                queued_results[pair[1]] = {"error": "worker_incomplete"}
             if read_policy and worker_in_flight:
                 # On a crash/timeout the consumed bytes are unknown. Stop before
                 # issuing another worker the same remaining allowance.
                 from .diagnostics import DiagnosticError
                 raise DiagnosticError("WORKER_USAGE_UNKNOWN", "candidate worker usage unavailable") from error
+            if config.get("_task") and worker_in_flight:
+                task_usage_unknown = True
             findings.append(Finding(name, "worker_incomplete", "检查未完成：" + type(error).__name__, status="Unknown"))
             total_findings += 1
             complete_counts[name + "/worker_incomplete"] = 1

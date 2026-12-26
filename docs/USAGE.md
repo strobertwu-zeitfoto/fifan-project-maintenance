@@ -51,7 +51,7 @@ python3.12 -m venv .venv
 ./bin/fifan-maintain apply --project /absolute/path/to/project --plan /outside/plan.json --operations-dir /outside/records
 ```
 
-verify/recover的journal必须使用apply实际返回的路径。先核当前状态和后续修改，不能拿恢复覆盖用户的新内容。普通文件批次不是跨文件原子事务。
+verify/recover的journal必须使用apply实际返回的路径。先核当前状态和后续修改，不能拿恢复覆盖用户的新内容。普通文件批次不是跨文件原子事务。预览的计划、差异和回执使用互相独立的工程外文件，勿与请求或任务配置重合。通配保护目录同样保护子文件。批量移动或快照不能让同一路径既作文件又作目录。旧移动批次遇到这类冲突时，保留原日志，使用原工程和原配置恢复；来源或目录归属改变会阻断恢复。
 
 - [v1操作](../examples/operations.example.json)：精确replace/move；old须在原文唯一。
 - [v2快照](../examples/operations-v2.example.json)：快照和正文修改进入同一日志，保留来源/分类依据与guards。
@@ -99,3 +99,21 @@ Passed表示明确范围内实际通过；Failed表示已检查并发现失败�
 [验证和平台限制](VALIDATION.md) · [开发测试](TESTING.md) · [依赖与声明](DEPENDENCIES.md)
 
 对精确来源保存的基线执行 `compare --plan` 时，传入与基线一致的 `--files` 或 `--task-profile` 及引用授权。基线单独指定了 `--max-seconds` 时，也传入相同的秒数。工具先核对基线的工程、范围、版本和预算，再读取计划参与文件。多批会话的输出请选择独立路径；清单、日志、绑定输入及读回的恢复计划若与输出重合，命令会在写入前拒绝。
+
+## 核对说明中的命令、默认设置和版本
+
+在 `.fifan-maintenance.json` 中声明 `documentation_contracts`。每条指定一份 Markdown 说明和一份事实依据。运行 `check --checks doc_contracts` 可单独查看结果。使用精确范围时，把说明列入 `--files`，并通过 `--reference-bodies` 授权读取依据。
+
+```json
+{
+  "documentation_contracts": [
+    {"kind": "cli", "document": "README.md", "source": "src/options.py", "symbol": "COMMANDS", "executable": "mytool"},
+    {"kind": "default", "document": "README.md", "source": "src/options.py", "symbol": "DEFAULTS", "prefix": "默认超时：", "pointer": "/timeout"},
+    {"kind": "version", "document": "README.md", "source": "pyproject.toml", "prefix": "当前版本：", "pointer": "/project/version"}
+  ]
+}
+```
+
+命令依据使用程序实际采用的命令表，结构如 `{"check": ["--files"], "doc verify": ["--strict"]}`。清单支持长选项和单字母短选项（如 `-f`）。短选项组合等无法可靠判读的写法保留为 `Unknown`。检查从 Markdown 行内代码和 Shell 代码块提取指定程序的单行示例。默认值和版本使用指定前缀匹配整行，其后写一个值，例如 `默认超时：30`。Python 依据支持单次声明的模块级字面常量。JSON 和 TOML 用 JSON Pointer 定位字段。输出保留行号、依据路径和待核实原因。动态 Python 值、复合 Shell 示例、缺失依据和超出授权的正文保留为 `Unknown`。
+
+普通磁盘检查连续选择 `documents,links` 或 `links,documents` 时，小批 Markdown 可由盘点、链接和文档检查共享原件及解析结果。复用限于本次运行、最多 512 份和 1 MiB 正文。超出限额或原件发生变化的文件按常规读取。命中缓存仍占用各检查的逻辑预算，实际读取量仅计物理读取。组合检查后项超时时保留前项已送达的完整结果。精确任务范围与候选预演沿用逐项预算。精确任务中若前项用量无法核实，后项停止读取。

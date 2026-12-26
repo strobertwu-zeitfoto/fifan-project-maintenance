@@ -183,6 +183,33 @@ def compilation_summary(value):
     return {'status': value.get('status'), 'input_version': value.get('input_version'), 'output_version': value.get('output_version'), 'operations': len(operations), 'patches': sum(len(item.get('patches', [])) for item in operations), 'archive_proofs': len(value.get('archive_proofs', []))}
 
 
+def _check_preview_paths(args, root):
+    """Validate all requested outputs before publishing even the first artifact."""
+    from .diagnostics import DiagnosticError
+    from .inventory import protection_key
+
+    paths = [Path(value).expanduser().resolve(strict=True)
+             for value in (args.request, args.task_profile) if value is not None]
+    for value in (args.plan, args.diff_output, args.receipt):
+        if value is None:
+            continue
+        path = Path(value).expanduser().absolute()
+        if ".." in path.parts or any(part.is_symlink() for part in (path, *path.parents)):
+            raise ValueError("noncanonical or symlink preview output")
+        if any(parent.exists() and not parent.is_dir() for parent in path.parents):
+            raise ValueError("preview output ancestor is not a directory")
+        path = path.resolve()
+        if path.is_relative_to(root) or (path.exists() and not path.is_file()):
+            raise ValueError("preview output must be a regular file outside project")
+        key = Path(protection_key(str(path)))
+        for other in paths:
+            other_key = Path(protection_key(str(other)))
+            if (key.is_relative_to(other_key) or other_key.is_relative_to(key)
+                    or path.exists() and other.exists() and path.samefile(other)):
+                raise DiagnosticError("OUTPUT_INPUT_CONFLICT")
+        paths.append(path)
+
+
 def save_preview_receipt(value, args, root, required=False):
     path = args.receipt
     if path is None and required:
@@ -203,6 +230,8 @@ def main(argv=None):
     from contextlib import ExitStack
     read_scopes = ExitStack()
     try:
+        if getattr(args, "request", None) == "":
+            raise ValueError("empty request path")
         root = project_root(args.project)
         config = load_config(root)
         if args.command == 'advisory':
@@ -392,7 +421,9 @@ def main(argv=None):
                 output_file(args.state, json.dumps(state, ensure_ascii=True), root)
             return 1 if report["has_failures"] else 0
         if args.command == "preview":
+            _check_preview_paths(args, root)
             request = input_json(args.request)
+            request_sha256 = hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()
             compilation = None
             prepared_plan = None
             if not isinstance(request, dict):
@@ -455,7 +486,7 @@ def main(argv=None):
             full_diff = _display("".join(diffs))
             if args.diff_output:
                 output_file(args.diff_output, full_diff, root)
-            receipt = {'schema_version': 1, 'root': str(root), 'plan_operation_id': plan['operation_id'], 'request_sha256': hashlib.sha256(json.dumps(input_json(args.request), sort_keys=True).encode()).hexdigest(), 'compilation': compilation}
+            receipt = {'schema_version': 1, 'root': str(root), 'plan_operation_id': plan['operation_id'], 'request_sha256': request_sha256, 'compilation': compilation}
             if before_measure is not None:
                 after_config = {**measurement_config, '_overlay': {path: base64.b64encode(data).decode('ascii') if data is not None else None for path, data in proposed.items()}}
                 after_measure = measure(root, after_config, measurement)

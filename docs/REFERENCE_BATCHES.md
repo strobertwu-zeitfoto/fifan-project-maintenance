@@ -33,7 +33,16 @@ Use a fresh external output filename for each checkpoint. A checkpoint with more
 work left reports **Partial** and incomplete coverage. Retain the printed
 fingerprint separately. Continue with `--resume <previous.json>` and
 `--reference-fingerprint <retained-fingerprint>`; do not take the anchor from an
-untrusted edited receipt. The resume command must use the same request/scope.
+untrusted edited receipt. Even at `--max-output-bytes 128`, the stdout JSON for
+a successful advance includes the checkpoint fingerprint and status.
+`output_truncated: true` indicates that additional fields are in the checkpoint.
+
+The resume command must use the same scope and complete JSON request, including
+approval, destination and closure fields. Whitespace, object key order and the
+request filename can change. If the first advance omitted `--request`, omit it
+on resume too. Version 1 checkpoints lack this request binding. Keep them for
+reference and start a new `reference-advance` without `--resume` or
+`--reference-fingerprint`, using a fresh external output filename.
 
 Resume compares the project/profile/config, parser implementation, ordered batch
 coverage and complete inventory, then freshly hashes completed files with the

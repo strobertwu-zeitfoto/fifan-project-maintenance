@@ -253,34 +253,144 @@ def test_profile_strict_opt_in_contract(tmp_path, options):
         dc.load_profile(profile.root, profile.config, {'schema_version': 1, 'project_root': str(profile.root), 'reference_batching': options})
 
 
-def test_cli_receipt_is_exact_and_resume_uses_external_anchor(tmp_path, capsys):
-    from fifan_maintenance.cli import main
-    profile, request, _, _ = batched_cleanup(tmp_path)
+def reference_cli_fixture(tmp_path, command):
+    if command == 'cleanup':
+        profile, request, _, _ = batched_cleanup(tmp_path)
+    else:
+        project = tmp_path / 'project'
+        project.mkdir()
+        original, request = archive_fixture(project)
+        (project / 'refs/a.txt').write_text('Additional retained reference\n')
+        data = deepcopy(original.data)
+        data['reference_batching'] = dict(OPTIONS)
+        data['budgets']['max_reference_files'] = 1
+        profile = dc.load_profile(project, original.config, data)
     config = tmp_path / 'profile.json'
     req = tmp_path / 'request.json'
     config.write_text(json.dumps(profile.data))
     req.write_text(json.dumps(request))
-    args = ['--project', str(profile.root), '--profile', str(config), '--request', str(req)]
+    return profile, request, req, ['--project', str(profile.root), '--profile', str(config)]
+
+
+@pytest.mark.parametrize('command', ['cleanup', 'directory'])
+@pytest.mark.parametrize('action', ['reference-estimate', 'reference-advance'])
+def test_cli_distinguishes_empty_request_from_omission(tmp_path, capsys, command, action):
+    from fifan_maintenance.cli import main
+    _, _, req, args = reference_cli_fixture(tmp_path, command)
+    req.write_text('{}')
+    cmd = [command, action, *args]
+    output = tmp_path / 'reference.json'
+
+    assert main([*cmd, '--request', '', '--output', str(output)]) == 2
+    assert json.loads(capsys.readouterr().err)['reason_code'] == 'INVALID_INPUT'
+    assert not output.exists()
+    assert main([*cmd, '--request', str(req), '--output', str(output)]) == 2
+    captured = capsys.readouterr()
+    assert not captured.out
+    assert json.loads(captured.err)['reason_code'] == 'INVALID_INPUT'
+    assert not output.exists()
+
+    assert main([*cmd, '--output', str(output)]) == 0
+    result = dc.load_artifact(output)
+    if action == 'reference-estimate':
+        assert result['status'] == 'Passed' and result['body_bytes_read'] == 0
+    else:
+        assert result['status'] == 'Partial' and result['binding']['request_sha256'] == dc.digest(None)
+
+
+@pytest.mark.parametrize('command', ['cleanup', 'directory'])
+@pytest.mark.parametrize('limit', [128, 8192])
+def test_cli_receipt_is_exact_and_resume_uses_external_anchor(tmp_path, capsys, command, limit):
+    from fifan_maintenance.cli import main
+    profile, _, req, args = reference_cli_fixture(tmp_path, command)
+    args += ['--request', str(req), '--max-output-bytes', str(limit)]
     predicted = tmp_path / 'estimate.json'
-    assert main(['cleanup', 'reference-estimate', *args, '--output', str(predicted)]) == 0
+    assert main([command, 'reference-estimate', *args, '--output', str(predicted)]) == 0
     capsys.readouterr()
     assert dc.load_artifact(predicted)['body_bytes_read'] == 0
     initial = tmp_path / 'initial.json'
-    assert main(['cleanup', 'reference-advance', *args, '--output', str(initial)]) == 0
-    summary = json.loads(capsys.readouterr().out)
+    assert main([command, 'reference-advance', *args, '--output', str(initial)]) == 0
+    stdout = capsys.readouterr().out
+    assert len(stdout.encode('utf-8')) <= limit
+    summary = json.loads(stdout)
     first = dc.load_artifact(initial)
     assert first['status'] == summary['status'] == 'Partial'
+    assert first['fingerprint'] == summary['fingerprint']
+    assert summary.get('output_truncated', False) is (limit == 128)
     dc.validate_seal(first)
     final = tmp_path / 'final.json'
-    assert main(['cleanup', 'reference-advance', *args, '--resume', str(initial),
+    assert main([command, 'reference-advance', *args, '--resume', str(initial),
                  '--reference-fingerprint', summary['fingerprint'], '--max-batches', '20', '--output', str(final)]) == 0
-    capsys.readouterr()
-    assert dc.load_artifact(final)['complete']
+    stdout = capsys.readouterr().out
+    assert len(stdout.encode('utf-8')) <= limit
+    summary = json.loads(stdout)
+    completed = dc.load_artifact(final)
+    assert completed['complete'] and summary['status'] == completed['status'] == 'Passed'
+    assert completed['fingerprint'] == summary['fingerprint']
+    assert completed['usage']['validation_bytes_read'] == first['usage']['reference_bytes_read'] > 0
+    assert completed['usage']['reference_bytes_read'] > 0
     assert dc.load_artifact(initial) == first
     # Public inspection outputs may never create project files.
-    assert main(['cleanup', 'reference-advance', *args, '--output', str(profile.root / 'unsafe.json')]) == 2
+    assert main([command, 'reference-advance', *args, '--output', str(profile.root / 'unsafe.json')]) == 2
     capsys.readouterr()
     assert not (profile.root / 'unsafe.json').exists()
+
+
+@pytest.mark.parametrize('command', ['cleanup', 'directory'])
+def test_cli_resume_requires_complete_original_request(tmp_path, capsys, command):
+    from fifan_maintenance.cli import main
+    _, request, req, args = reference_cli_fixture(tmp_path, command)
+    cmd = [command, 'reference-advance', *args]
+    initial = tmp_path / 'initial.json'
+    assert main([*cmd, '--request', str(req), '--output', str(initial)]) == 0
+    summary = json.loads(capsys.readouterr().out)
+    first = dc.load_artifact(initial)
+    resume = [*cmd, '--resume', str(initial), '--reference-fingerprint', summary['fingerprint']]
+    final = tmp_path / 'final.json'
+    changed = deepcopy(request)
+    if command == 'cleanup':
+        changed['approval']['reference'] += ' changed'
+    else:
+        changed['batches'][0]['destination'] = 'changed/run'
+    req.write_text(json.dumps(changed))
+    assert main([*resume, '--request', str(req), '--output', str(final)]) == 2
+    assert json.loads(capsys.readouterr().err)['reason_code'] == 'SOURCE_CHANGED'
+    assert not final.exists()
+    assert main([*resume, '--output', str(final)]) == 2
+    assert json.loads(capsys.readouterr().err)['reason_code'] == 'SOURCE_CHANGED'
+    assert not final.exists()
+    assert dc.load_artifact(initial) == first
+    # File path, whitespace and JSON object key order do not change intent.
+    same = tmp_path / 'equivalent.json'
+    same.write_text(json.dumps(request, sort_keys=True, indent=2))
+    assert main([*resume, '--request', str(same), '--max-batches', '20', '--output', str(final)]) == 0
+    assert dc.load_artifact(final)['complete']
+
+
+@pytest.mark.parametrize('command', ['cleanup', 'directory'])
+def test_cli_legacy_checkpoint_requires_a_fresh_advance(tmp_path, capsys, command):
+    from fifan_maintenance.cli import main
+    _, _, req, args = reference_cli_fixture(tmp_path, command)
+    cmd = [command, 'reference-advance', *args, '--request', str(req)]
+    initial = tmp_path / 'initial.json'
+    assert main([*cmd, '--output', str(initial)]) == 0
+    capsys.readouterr()
+    legacy = dc.load_artifact(initial)
+    legacy['schema_version'] = 1
+    legacy['binding'].pop('request_sha256', None)
+    legacy = dc.seal(legacy)
+    legacy_path = tmp_path / 'legacy.json'
+    dc.write_artifact(legacy_path, legacy)
+    final = tmp_path / 'final.json'
+    assert main([*cmd, '--resume', str(legacy_path), '--reference-fingerprint', legacy['fingerprint'],
+                 '--output', str(final)]) == 2
+    diagnostic = json.loads(capsys.readouterr().err)
+    assert diagnostic['reason_code'] == 'REFERENCE_CHECKPOINT_OBSOLETE'
+    assert 'without --resume' in diagnostic['hint']
+    assert dc.load_artifact(legacy_path) == legacy
+    assert not final.exists()
+    assert main([*cmd, '--output', str(final)]) == 0
+    assert dc.load_artifact(final)['schema_version'] == 2
 
 
 def test_fresh_hash_rejects_facts_even_if_new_outer_and_batch_seals_are_endorsed(tmp_path):

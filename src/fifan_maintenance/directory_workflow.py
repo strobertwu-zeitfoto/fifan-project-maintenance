@@ -48,7 +48,7 @@ def _public(value, archive_checks):
                 row['journal_path'] = item['journal_path']
             if item.get('pilot_journal_path'):
                 row['historical_pilot_journal_path'] = item['pilot_journal_path']
-            if _archive_not_started(item):
+            if _archive_not_started(item) or check.get('state') == 'Unstarted':
                 row['recovery'] = 'NotStarted'
             elif check.get('status') == 'Passed' and check.get('state') == 'Restored':
                 row['recovery'] = 'Restored'
@@ -316,17 +316,28 @@ def _finish_pilot(run, item):
     run.checkpoint()
 
 
-def _resume_prepared_archive(run, batch, item):
-    from . import directory_archive as engine
-    if not item.get('plan_path'):
-        raise DirectoryError('JOURNAL_INVALID')
-    plan = run.load_saved_plan(item['plan_path'])
+def _unstarted_archive_plan(run, batch, item):
+    path = item.get('journal_path')
+    if (run.value['phase'] != 'archive' or run.arc is None or batch is None or not path
+            or item.get('stage') not in ('PilotApplying', 'FinalApplying') or item.get('restore_plan_path')
+            or any(step.get('artifact') == path for step in run.value['steps']) or not item.get('plan_path')):
+        raise DirectoryError('JOURNAL_INVALID', 'workflow does not establish an unstarted archive')
+    try:
+        plan = run.load_saved_plan(item['plan_path'])
+    except FileNotFoundError as error:
+        raise DirectoryError('JOURNAL_INVALID', 'prepared archive plan is missing') from error
     if (plan.get('kind') != 'directory-archive'
             or digest(plan.get('request')) != digest({'schema_version': 1, 'batches': [batch]})
             or str(run.records / (plan.get('operation_id', '') + '.directory.json')) != str(run.record_path(item['journal_path']))):
         raise DirectoryError('JOURNAL_INVALID')
+    return plan
+
+
+def _resume_prepared_archive(run, batch, item):
+    from . import directory_archive as engine
+    plan = _unstarted_archive_plan(run, batch, item)
     run.before_write()
-    journal = engine.apply(run.profile, plan, run.arc, run.records)
+    journal = engine._apply(run.profile, plan, run.arc, run.records, require_unstarted=True)
     checked = run.check_archive(item, journal, 'Archived')
     run.step('prepared-archive-resumed', checked, item['journal_path'])
     return journal
@@ -399,6 +410,24 @@ def _archive(run):
     run.value['metrics'].update(measurement_phase='archive', measurement_note=_ARCHIVE_MEASUREMENT_NOTE)
 
 
+def _skip_unstarted_archive(run, item):
+    from . import directory_archive as engine
+    source = item.get('source')
+    batch = None
+    if run.value['phase'] == 'archive' and source is not None:
+        batch = next((batch for batch in run.value['request']['batches'] if batch['source'] == source), None)
+    try:
+        plan = _unstarted_archive_plan(run, batch, item)
+        engine._verify_unstarted(run.profile, plan, run.arc, run.records)
+    except (OSError, ValueError) as error:
+        if source is not None:
+            run.archive_checks[source] = {'status': 'Unknown',
+                                          'reason_code': getattr(error, 'reason_code', 'JOURNAL_INVALID')}
+        raise
+    run.archive_checks[source] = {'status': 'Passed', 'state': 'Unstarted', 'payload_location': 'Source',
+                                  'payload_path': str(run.profile.root / source)}
+
+
 def _restore(run, supplied_journal):
     from . import directory_archive, search_view
     if supplied_journal is not None:
@@ -425,9 +454,8 @@ def _restore(run, supplied_journal):
         except FileNotFoundError:
             pass
         if journal is None:
-            if 'source' in item:
-                run.archive_checks[item['source']] = {'status': 'Unknown', 'reason_code': 'JOURNAL_INVALID'}
-            raise DirectoryError('JOURNAL_INVALID', 'restore batch has no readable active engine journal')
+            _skip_unstarted_archive(run, item)
+            continue
         if journal.get('kind') == 'directory-archive':
             if run.arc is None:
                 raise DirectoryError('EXTERNAL_ROOT_NOT_AUTHORIZED')

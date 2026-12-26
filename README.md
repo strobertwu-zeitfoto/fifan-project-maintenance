@@ -8,7 +8,7 @@ AI 少翻文件，把 token 留给开发。
 
 简体中文 · [English](README.en.md) · [官网 www.fifanlabs.com](https://www.fifanlabs.com)
 
-当前源码版本为 **1.6.0**。[变更记录](docs/CHANGELOG.md)
+当前源码候选版本为 **1.7.0**。[变更记录](docs/CHANGELOG.md)
 
 ## 下载 1.6.0
 

@@ -230,6 +230,102 @@ def test_restore_same_receipt_when_second_batch_destination_already_exists(case)
     assert (archive / 'batch2/other.bin').read_bytes() == b'preexisting external payload'
 
 
+@pytest.mark.parametrize('phase', ['archive', 'restore'])
+@pytest.mark.parametrize(('change', 'reason'), [
+    (None, None),
+    ('source', 'SOURCE_CHANGED'),
+    ('destination', 'DESTINATION_EXISTS'),
+    ('staging', 'JOURNAL_INVALID'),
+])
+def test_resume_prepared_second_batch_after_exit(case, tmp_path, phase, change, reason):
+    profile, request, archive, records = second_batch(case)
+    profile_path = tmp_path / 'profile.json'
+    dc.write_artifact(profile_path, profile.data)
+    code = r'''
+import json, os, sys
+from pathlib import Path
+from fifan_maintenance import directory_archive as engine, directory_common as dc, directory_workflow as wf
+from fifan_maintenance.project import load_config
+root, profile_path, archive, records, request, change = sys.argv[1:]
+profile = dc.load_profile(root, load_config(Path(root)), profile_path)
+apply, prepare = engine.apply, engine._prepare_locator
+def stop_before_journal(profile, plan, *args):
+    if plan['batches'][0]['source'] == 'history2' and change != 'staging':
+        os._exit(85)
+    return apply(profile, plan, *args)
+def stop_after_staging(profile, record, index, records):
+    prepare(profile, record, index, records)
+    if record['plan']['batches'][index]['source'] == 'history2':
+        os._exit(85)
+engine.apply = stop_before_journal
+engine._prepare_locator = stop_after_staging
+wf.workflow(profile, phase='archive', request=json.loads(request), archive_root=archive, records_dir=records)
+'''
+    child = subprocess.run([sys.executable, '-B', '-c', code, str(profile.root), str(profile_path),
+                            str(archive), str(records), json.dumps(request), change or 'none'],
+                           capture_output=True, timeout=20)
+    assert child.returncode == 85, child.stderr.decode(errors='replace')
+    path, = records.glob('workflow-*/workflow.json')
+    first, second = dc.load_artifact(path)['batches']
+    assert (first['stage'], second['stage']) == ('Archived', 'FinalApplying')
+    journal = Path(second['journal_path'])
+    assert (archive / 'batch/old.bin').read_bytes() == b'original\x00\xff\r\n'
+    source = profile.root / 'history2/other.bin'
+    source_bytes = b'second payload'
+    assert source.read_bytes() == source_bytes
+    if change == 'source':
+        source_bytes = b'edited after exit'
+        source.write_bytes(source_bytes)
+    elif change == 'destination':
+        (archive / 'batch2').mkdir()
+        (archive / 'batch2/unrelated').write_bytes(b'external payload')
+    elif change == 'staging':
+        stage = records / dc.load_artifact(journal)['progress'][0]['locator']['stage']
+        assert (stage / 'ARCHIVED.md').is_file()
+        journal.rename(journal.with_suffix('.held'))
+        staged = (stage / 'ARCHIVED.md').read_bytes()
+        with pytest.raises(dc.DirectoryError) as error:
+            archive_engine.apply(profile, dc.load_artifact(second['plan_path']), archive, records)
+        assert error.value.reason_code == 'JOURNAL_INVALID'
+        assert (stage / 'ARCHIVED.md').read_bytes() == staged and source.read_bytes() == source_bytes
+        assert not (archive / 'batch2').exists()
+    assert not journal.exists()
+
+    resumed = workflow.workflow(profile, phase=phase, resume=path, archive_root=archive, records_dir=records)
+    if reason is None and phase == 'archive':
+        assert resumed['status'] == 'Passed' and resumed['completion'] == 'all_archived', resumed
+        assert dc.load_artifact(journal)['state'] == 'Archived'
+        assert (archive / 'batch2/other.bin').read_bytes() == source_bytes
+        assert not source.exists()
+        return
+
+    assert source.read_bytes() == source_bytes and not journal.exists()
+    assert dc.load_artifact(path)['batches'][1] == second
+    if reason is not None:
+        assert resumed['status'] == 'Blocked' and resumed['reason_code'] == reason, resumed
+        assert resumed['batch_summary'][1]['recovery'] == 'InspectReceipt'
+        assert (archive / 'batch/old.bin').read_bytes() == b'original\x00\xff\r\n'
+        assert dc.load_artifact(first['journal_path'])['state'] == 'Archived'
+        if change == 'destination':
+            assert (archive / 'batch2/unrelated').read_bytes() == b'external payload'
+        if change == 'staging':
+            assert (stage / 'ARCHIVED.md').is_file()
+            assert not (archive / 'batch2').exists()
+        return
+
+    assert resumed['status'] == 'Passed' and resumed['completion'] == 'all_recovered', resumed
+    assert resumed['batch_summary'][1] == {
+        'source': 'history2', 'recorded_stage': 'FinalApplying', 'verification_status': 'Passed',
+        'payload_location': 'Source', 'payload_path': str(source.parent),
+        'journal_path': second['journal_path'], 'recovery': 'NotStarted',
+    }
+    assert (profile.root / 'history/old.bin').read_bytes() == b'original\x00\xff\r\n'
+    assert not (archive / 'batch').exists() and not (archive / 'batch2').exists()
+    assert dc.load_artifact(first['journal_path'])['state'] == 'Restored'
+    repeated = workflow.workflow(profile, phase='restore', resume=path, archive_root=archive, records_dir=records)
+    assert repeated['status'] == 'Passed' and repeated['batch_summary'] == resumed['batch_summary']
+
+
 def test_restore_same_receipt_does_not_treat_missing_journal_as_unstarted(case):
     profile, request, archive, records = second_batch(case)
     result = workflow.workflow(profile, phase='archive', request=request, archive_root=archive, records_dir=records)

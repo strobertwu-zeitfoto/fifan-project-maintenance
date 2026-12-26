@@ -10,7 +10,7 @@ Let AI read less unrelated material and focus on development.
 
 [简体中文](README.md) · English · [www.fifanlabs.com](https://www.fifanlabs.com)
 
-The source tree is at **1.6.0**. [Changelog](docs/CHANGELOG.md)
+The source tree contains the **1.7.0** release candidate. [Changelog](docs/CHANGELOG.md)
 
 ## Download 1.6.0
 

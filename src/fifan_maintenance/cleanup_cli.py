@@ -215,13 +215,19 @@ def run(root, config, args):
 
 def _emit_reference(profile, args, result):
     # Persist the exact sealed receipt; only the public summary is redacted.
-    from copy import copy
     from .directory_common import write_artifact
+    from .reading import bounded_json
     if args.output:
         write_artifact(args.output, result, limit=profile.budgets['max_artifact_bytes'])
     public = {key: result[key] for key in ('kind', 'status', 'complete', 'fingerprint', 'batch_count',
               'next_batch', 'inspection_only', 'mutation_authorized', 'usage', 'estimated_parse_bytes',
               'body_bytes_read', 'reference_files', 'elapsed_seconds') if key in result}
-    output_args = copy(args)
-    output_args.output = None
-    return _emit(profile, output_args, public)
+    limit = min(args.max_output_bytes, profile.budgets['max_output_bytes'])
+    rendered = bounded_json(public, limit)
+    if result['kind'] == 'reference-session' and json.loads(rendered).get('output_truncated'):
+        # The retained anchor and actual status fit the minimum 128-byte
+        # budget, including the newline and the marker for omitted fields.
+        rendered = bounded_json({'status': result['status'], 'fingerprint': result['fingerprint'],
+                                 'output_truncated': True}, limit)
+    print(rendered, end='')
+    return 0

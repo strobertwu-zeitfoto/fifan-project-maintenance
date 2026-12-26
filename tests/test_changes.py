@@ -1083,3 +1083,172 @@ def test_table_guard_uses_commonmark_lines_after_unicode_separator(setup):
     restored = c.recover(root, Path(rec['journal_path']), cfg)
     assert c.verify(root, restored, cfg)['status'] == 'Passed'
     assert (root / 'README.md').read_bytes() == original.encode()
+
+
+@pytest.mark.parametrize("destinations", [("x", "x/y"), ("x/y", "x"), ("X", "x/y")])
+@pytest.mark.parametrize("version", [1, 2])
+def test_parent_file_conflict_rejected_before_publication(setup, monkeypatch, destinations, version):
+    root, out, cfg = setup
+    request = {"operations": [{"type": "move", "path": path, "destination": target}
+                              for path, target in zip(("README.md", "old.md"), destinations)]}
+    if version == 2:
+        request["version"] = 2
+    with pytest.raises(ValueError, match="file and directory"):
+        c.preview(root, request, cfg)
+    with monkeypatch.context() as patch:
+        patch.setattr(c, "_check_operation_aliases", lambda *args: None)
+        legacy = c.preview(root, request, cfg)
+    with pytest.raises(ValueError, match="file and directory"):
+        c.apply(root, legacy, cfg, out)
+    assert not out.exists()
+    assert (root / "old.md").read_text() == "history"
+
+
+@pytest.mark.parametrize("destinations", [("x", "x/y"), ("x/y", "x")])
+def test_recover_legacy_parent_file_conflict(setup, monkeypatch, destinations):
+    root, out, cfg = setup
+    request = {"operations": [{"type": "move", "path": path, "destination": target}
+                              for path, target in zip(("README.md", "old.md"), destinations)]}
+    with monkeypatch.context() as patch:
+        patch.setattr(c, "_check_operation_aliases", lambda *args: None)
+        plan = c.preview(root, request, cfg)
+        with pytest.raises((ValueError, FileExistsError)):
+            c.apply(root, plan, cfg, out)
+    journal = out / (plan["operation_id"] + ".json")
+    assert json.loads(journal.read_text())["completed"] == [0]
+    (root / "old.md").write_text("later edit")
+    with pytest.raises(ValueError):
+        c.recover(root, journal, cfg)
+    assert not (root / "README.md").exists()
+    (root / "old.md").write_text("history")
+    recovered = c.recover(root, journal, cfg)
+    assert c.verify(root, recovered, cfg)["status"] == "Passed"
+    assert (root / "README.md").read_bytes() == b"one\r\ntwo\r\n"
+    assert not (root / "x").exists()
+
+
+@pytest.mark.parametrize("pattern", ["private-?", "private-[ab]", "PRIVATE-?/", "private-?/**"])
+def test_protected_ancestor_glob_blocks_preview_and_existing_plan(setup, monkeypatch, pattern):
+    root, out, cfg = setup
+    (root / "private-a").mkdir()
+    source = root / "private-a/note.md"
+    source.write_text("before")
+    cfg["protected"] = [pattern]
+    request = {"operations": [{"type": "replace", "path": "private-a/note.md", "old": "before", "new": "after"}]}
+    with monkeypatch.context() as patch:
+        patch.setattr(c, "_relative", lambda rel, config: rel)
+        legacy = c.preview(root, request, cfg)
+    with pytest.raises(ValueError, match="protected"):
+        c.preview(root, request, cfg)
+    with pytest.raises(ValueError, match="protected"):
+        c.apply(root, legacy, cfg, out)
+    with pytest.raises(ValueError, match="protected"):
+        c.preview(root, {"operations": [{"type": "move", "path": "old.md", "destination": "private-a/new"}]}, cfg)
+    assert not out.exists() and source.read_text() == "before"
+
+
+@pytest.mark.parametrize("first,second", [
+    ("plan", "diff-output"), ("plan", "receipt"), ("receipt", "diff-output"),
+    ("request", "plan"), ("request", "diff-output"), ("request", "receipt"), ("task-profile", "receipt"),
+])
+def test_preview_output_conflicts_preserve_inputs(setup, tmp_path, capsys, first, second):
+    from fifan_maintenance.cli import main
+    root, _, _ = setup
+    paths = {name: tmp_path / (name + ".json") for name in ("plan", "diff-output", "receipt", "request", "task-profile")}
+    paths["request"].write_text(json.dumps(request()))
+    paths["task-profile"].write_text(json.dumps({"schema_version": 1, "sources": ["README.md", "old.md"]}))
+    paths[second] = paths[first]
+    before = {p: p.read_bytes() if p.exists() else None for p in paths.values()}
+    args = [v for name, path in paths.items() for v in ("--" + name, str(path))]
+    assert main(["preview", "--project", str(root), *args]) == 2
+    assert json.loads(capsys.readouterr().err)["reason_code"] == "OUTPUT_INPUT_CONFLICT"
+    assert {p: p.read_bytes() if p.exists() else None for p in paths.values()} == before
+
+
+def test_write_protection_keeps_literal_bracket_directory(setup):
+    _, _, cfg = setup
+    cfg["protected"] = ["draft[1]"]
+    for path in ("draft[1]/a.md", "draft1/a.md"):
+        with pytest.raises(ValueError, match="protected"):
+            c._relative(path, cfg)
+
+
+@pytest.mark.parametrize("alias", ["case", "hardlink", "nested"])
+def test_preview_output_aliases_rejected_before_plan_write(setup, tmp_path, capsys, alias):
+    from fifan_maintenance.cli import main
+    root, _, _ = setup
+    source, plan = tmp_path / "request.json", tmp_path / "plan.json"
+    source.write_text(json.dumps(request()))
+    if alias == "hardlink":
+        other = tmp_path / "linked.json"
+        os.link(source, other)
+    elif alias == "case":
+        other = tmp_path / "PLAN.json"
+    else:
+        other = plan / "receipt.json"
+    assert main(["preview", "--project", str(root), "--request", str(source),
+                 "--plan", str(plan), "--receipt", str(other)]) == 2
+    assert json.loads(capsys.readouterr().err)["reason_code"] == "OUTPUT_INPUT_CONFLICT"
+    assert not plan.exists() and json.loads(source.read_text()) == request()
+
+
+@pytest.mark.parametrize("change", ["replace-parent", "existing-parent", "extra", "case-file", "case-directory"])
+def test_old_move_conflict_checks_live_ownership_and_aliases(setup, monkeypatch, change):
+    root, out, cfg = setup
+    if change == "existing-parent":
+        (root / "d").mkdir()
+    destinations = {"replace-parent": ("d/x", "d/x/y"), "existing-parent": ("d/x", "d/x/y"), "extra": ("x/y", "x"),
+                    "case-file": ("X", "x/y"), "case-directory": ("X/y", "x")}[change]
+    if change.startswith("case") and not (root / "readme.md").exists():
+        pytest.skip("requires case-insensitive volume")
+    request = {"operations": [{"type": "move", "path": path, "destination": target}
+                              for path, target in zip(("README.md", "old.md"), destinations)]}
+    with monkeypatch.context() as patch:
+        patch.setattr(c, "_check_operation_aliases", lambda *args: None)
+        plan = c.preview(root, request, cfg)
+        with pytest.raises((ValueError, FileExistsError)):
+            c.apply(root, plan, cfg, out)
+    journal = out / (plan["operation_id"] + ".json")
+    if change in {"replace-parent", "existing-parent"}:
+        (root / "d").rename(root / "kept")
+        (root / "d").mkdir()
+        (root / "d/x").write_bytes((root / "kept/x").read_bytes())
+        (root / "d/x").chmod(0o640)
+        before = journal.read_bytes()
+        with pytest.raises(ValueError, match="ownership"):
+            c.recover(root, journal, cfg)
+        assert journal.read_bytes() == before and not (root / "README.md").exists()
+        assert (root / "d/x").is_file() and (root / "kept/x").is_file()
+        return
+    if change == "extra":
+        (root / "x/keep").write_text("user edit")
+    for _ in range(2):
+        restored = c.recover(root, journal, cfg)
+        assert c.verify(root, restored, cfg)["status"] == "Passed"
+        assert (root / "README.md").read_bytes() == b"one\r\ntwo\r\n"
+        assert (root / "old.md").read_text() == "history"
+        if change == "extra":
+            assert (root / "x/keep").read_text() == "user edit"
+
+
+def test_protect_nested_wildcard_ancestor(setup):
+    root, out, cfg = setup
+    cfg["protected"] = ["*private-?"]
+    (root / "docs/private-a").mkdir(parents=True)
+    (root / "docs/private-a/file").write_text("old")
+    for op in (dict(type="replace", path="docs/private-a/file", old="old", new="new"),
+               dict(type="move", path="old.md", destination="docs/private-a/added")):
+        with pytest.raises(ValueError, match="protected"):
+            c.preview(root, {"operations": [op]}, cfg)
+
+
+@pytest.mark.parametrize("bad", ["parent", "regular", "nested"])
+def test_preview_rejects_unsafe_ancestors_before_any_publication(setup, tmp_path, capsys, bad):
+    from fifan_maintenance.cli import main
+    root, _, _ = setup
+    source, plan = tmp_path / "request.json", tmp_path / "plan.json"
+    source.write_text(json.dumps(request()))
+    other = {"parent": root / "newdir/../../out", "regular": source / "file", "nested": plan / "../diff"}[bad]
+    assert main(["preview", "--project", str(root), "--request", str(source),
+                 "--plan", str(plan), "--diff-output", str(other)]) == 2
+    assert not plan.exists() and not (root / "newdir").exists() and not (tmp_path / "out").exists()

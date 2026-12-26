@@ -162,11 +162,11 @@ def run(root, config, args):
         from .reference_batches import estimate, advance
         from .directory_census import _References, _request_batches
         request = load_artifact(args.request, limit=limit) if args.request else None
-        sources = tuple(item['source'] for item in _request_batches(profile, request)) if request else ()
+        sources = tuple(item['source'] for item in _request_batches(profile, request)) if request is not None else ()
         reader = _References(profile, sources)
         roots = [item['path'] for item in profile.data['reference_sources']]
         result = (estimate(reader, roots) if action == 'reference-estimate' else advance(reader, roots,
-            resume=load_artifact(args.resume, limit=limit) if args.resume else None,
+            request=request, resume=load_artifact(args.resume, limit=limit) if args.resume else None,
             expected_fingerprint=args.reference_fingerprint, max_batches=args.max_batches))
         from .cleanup_cli import _emit_reference
         return _emit_reference(profile, args, result)

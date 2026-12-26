@@ -66,7 +66,7 @@ def safe_path(root: Path, rel: str) -> Path:
     return current
 
 
-def read_bytes(root: Path, rel: str, limit: int, *, probe: bool = True) -> bytes:
+def read_bytes(root: Path, rel: str, limit: int, *, probe: bool = True, on_read=None) -> bytes:
     """Read a bounded, stable regular file using non-following directory handles."""
     if type(probe) is not bool:
         raise ValueError("invalid read probe policy")
@@ -104,6 +104,8 @@ def read_bytes(root: Path, rel: str, limit: int, *, probe: bool = True) -> bytes
                 block = os.read(file_fd, min(remaining, 65536))
                 if not block:
                     break
+                if on_read is not None:
+                    on_read(len(block))
                 chunks.append(block)
                 remaining -= len(block)
             data = b"".join(chunks)
@@ -142,10 +144,10 @@ def load_config(root: Path) -> dict[str, Any]:
     except FileNotFoundError:
         config["_explicit_include"] = False
         return config
-    if not isinstance(data, dict) or set(data) - set(config):
+    if not isinstance(data, dict) or set(data) - set(config) - {"documentation_contracts"}:
         raise ValueError("config must be an object with supported fields only")
     for key, value in data.items():
-        expected = type(config[key])
+        expected = list if key == "documentation_contracts" else type(config[key])
         if type(value) is not expected:
             raise ValueError("invalid config type: " + key)
         if expected is int and value <= 0:
@@ -173,6 +175,9 @@ def load_config(root: Path) -> dict[str, Any]:
     if config["anchor_style"] not in {"github", "unknown"}:
         raise ValueError("unsupported anchor_style")
     validate_json_contracts(config["json_contracts"])
+    if "documentation_contracts" in config:
+        from .checks.doc_contracts import validate_contracts
+        validate_contracts(config["documentation_contracts"])
     config["_explicit_include"] = "include" in data
     return config
 

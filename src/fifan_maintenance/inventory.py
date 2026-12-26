@@ -190,6 +190,20 @@ def collect(ctx: Context) -> list[Finding]:
         except (OSError, ValueError) as error:
             skipped['body_read_error'] += 1
             findings.append(Finding('inventory', 'read_error', '正文不可读取：' + type(error).__name__, rel, status='Unknown'))
+            return
+        if (ctx.markdown_prefetch is not None and info is not None and rel.lower().endswith(('.md', '.markdown'))
+                and len(ctx.markdown_prefetch) < 512 and ctx.markdown_prefetch_bytes + len(data) <= 1024 * 1024):
+            stamp = ctx.file_stamp(info)
+            try:
+                if stamp != ctx.file_stamp(ctx.metadata(rel)):
+                    return
+            except (OSError, ValueError):
+                # The completed inventory hash remains valid for its read.
+                # Let each check inspect the current path independently.
+                return
+            import base64
+            ctx.markdown_prefetch[rel] = [stamp, base64.b64encode(data).decode('ascii')]
+            ctx.markdown_prefetch_bytes += len(data)
 
     def walk_disk():
         for base, dirs, names, directory_fd in os.fwalk(ctx.root, follow_symlinks=False, onerror=walk_error):

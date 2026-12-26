@@ -117,6 +117,135 @@ def test_exact_authorization_can_quarantine_then_purge(case):
     assert not (case[0].root / 'old.log').exists()
 
 
+@pytest.mark.parametrize(('phase', 'replacement', 'reason'), [
+    ('before-checkpoint', 'other-batch', 'JOURNAL_CHANGED'),
+    ('after-checkpoint', 'other-batch', 'JOURNAL_CHANGED'),
+    ('completed', 'other-batch', 'JOURNAL_CHANGED'),
+    ('before-checkpoint', 'new-approval', 'APPROVAL_REQUIRED'),
+    ('before-checkpoint', 'stale-journal', 'JOURNAL_CHANGED'),
+])
+def test_workflow_rejects_unbound_purge_plan(case, monkeypatch, phase, replacement, reason):
+    profile, request, quarantine, records = case
+    other_request = copy.deepcopy(request)
+    other_request['items'][0]['source'] = 'other.log'
+    profile = policy.load_profile(profile.root, profile.config, {
+        **profile.data, 'candidates': [*profile.data['candidates'],
+                                       {'path': 'other.log', 'kind': 'completed_log'}]})
+    (profile.root / 'other.log').write_bytes(b'other fixture log\n')
+    other_plan = ops.preview(profile, other_request, quarantine, records)
+    other_journal = ops.apply(profile, other_plan, quarantine, records, approve_plan=other_plan['fingerprint'])
+    other_purge = ops.purge_preview(profile, other_journal, quarantine, records)
+    other_payload = quarantine / other_plan['items'][0]['quarantine_relative']
+    other_journal_path = Path(other_journal['journal_path'])
+    original_journal_bytes = other_journal_path.read_bytes()
+
+    plan = ops.preview(profile, request, quarantine, records)
+    arguments = dict(mode='purge', request=request, approve_plan=plan['fingerprint'],
+                     Q=quarantine, records_dir=records)
+    checkpointed = phase != 'before-checkpoint'
+    if phase == 'completed':
+        initial = mw.workflow(profile, plan=plan, **arguments)
+        assert initial['state'] == 'Completed', initial
+    else:
+        class Interrupted(BaseException):
+            pass
+
+        checkpoint = mw._Run.checkpoint
+
+        def interrupt(run):
+            if run.value['state'] != 'Purging' or checkpointed:
+                checkpoint(run)
+            if run.value['state'] == 'Purging':
+                raise Interrupted
+
+        with monkeypatch.context() as patch:
+            patch.setattr(mw._Run, 'checkpoint', interrupt)
+            with pytest.raises(Interrupted):
+                mw.workflow(profile, plan=plan, **arguments)
+    receipt_path, = records.glob('maintenance-*/workflow.json')
+    receipt_bytes = receipt_path.read_bytes()
+    progress = dc.load_artifact(receipt_path)['cleanup']
+    assert ('purge_fingerprint' in progress) == checkpointed
+    purge_path = receipt_path.parent / 'purge-plan.json'
+    original = dc.load_artifact(purge_path)
+    original_payload = quarantine / plan['items'][0]['quarantine_relative']
+    if replacement == 'new-approval':
+        candidate = ops.purge_preview(profile, progress['journal_path'], quarantine, records, approval={
+            'quarantine_fingerprint': plan['fingerprint'],
+            'reference': 'separate standalone fixture approval', 'loss_accepted': True})
+    elif replacement == 'stale-journal':
+        candidate = dc.seal({**original, 'journal_fingerprint': '0' * 64})
+    else:
+        candidate = other_purge
+    dc.write_artifact(purge_path, candidate, replace=True)
+
+    blocked = mw.workflow(profile, resume=receipt_path, **arguments)
+    assert blocked['status'] == 'Blocked' and blocked['reason_code'] == reason, blocked
+    assert other_payload.read_bytes() == b'other fixture log\n'
+    assert other_journal_path.read_bytes() == original_journal_bytes
+    if phase == 'completed':
+        assert blocked['live_verification'] == 'Blocked'
+        assert receipt_path.read_bytes() == receipt_bytes
+    else:
+        assert original_payload.read_bytes() == b'closed fixture process log\n'
+        assert ('purge_fingerprint' in dc.load_artifact(receipt_path)['cleanup']) == checkpointed
+
+    dc.write_artifact(purge_path, original, replace=True)
+    resumed = mw.workflow(profile, resume=receipt_path, **arguments)
+    assert resumed['status'] == 'Passed' and resumed['cleanup_state'] == 'Purged', resumed
+    assert not original_payload.exists()
+    assert other_payload.read_bytes() == b'other fixture log\n'
+
+
+@pytest.mark.parametrize('entry', ['workflow', 'engine'])
+def test_purge_rejects_requalified_material_from_same_batch(case, monkeypatch, entry):
+    profile, request, quarantine, records = case
+    plan = ops.preview(profile, request, quarantine, records)
+    arguments = dict(mode='purge', request=request, approve_plan=plan['fingerprint'],
+                     Q=quarantine, records_dir=records)
+    checkpoint = mw._Run.checkpoint
+
+    class Interrupted(BaseException):
+        pass
+
+    def interrupt(run):
+        if run.value['state'] == 'Purging':
+            raise Interrupted
+        checkpoint(run)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(mw._Run, 'checkpoint', interrupt)
+        with pytest.raises(Interrupted):
+            mw.workflow(profile, plan=plan, **arguments)
+    receipt_path, = records.glob('maintenance-*/workflow.json')
+    journal_path = Path(dc.load_artifact(receipt_path)['cleanup']['journal_path'])
+    journal_bytes = journal_path.read_bytes()
+    purge_path = receipt_path.parent / 'purge-plan.json'
+    purge_plan = dc.load_artifact(purge_path)
+    payload = quarantine / plan['items'][0]['quarantine_relative']
+    payload_bytes = payload.read_bytes()
+
+    (profile.root / 'current/entry.md').write_text('# Current\nUpdated retained documentation.\n')
+    qualification = policy.qualify(profile, request, relocations={
+        'old.log': {'root': str(quarantine), 'path': plan['items'][0]['quarantine_relative']}})
+    assert qualification['status'] == 'Passed'
+    assert qualification['material_sha256'] != plan['material_sha256']
+    changed = dc.seal({**purge_plan, 'qualification': qualification,
+                       'material_sha256': qualification['material_sha256']})
+    dc.write_artifact(purge_path, changed, replace=True)
+
+    if entry == 'workflow':
+        result = mw.workflow(profile, resume=receipt_path, **arguments)
+        assert result['status'] == 'Blocked' and result['reason_code'] == 'SOURCE_CHANGED', result
+        assert 'purge_fingerprint' not in dc.load_artifact(receipt_path)['cleanup']
+    else:
+        with pytest.raises(ValueError) as error:
+            ops.purge(profile, changed, quarantine, records, approve_plan=changed['fingerprint'])
+        assert error.value.reason_code == 'SOURCE_CHANGED'
+    assert payload.read_bytes() == payload_bytes
+    assert journal_path.read_bytes() == journal_bytes
+
+
 def test_explicit_after_check_uses_post_cleanup_baseline(case, tmp_path, monkeypatch):
     profile, _, _, _ = case
     after = task_profile(case, tmp_path)
@@ -737,6 +866,15 @@ mw.workflow(profile,mode='purge',request=request,plan=plan,approve_plan=plan['fi
                         Q=quarantine, records_dir=records, resume=receipts[0])
     assert wrong['status'] == 'Blocked' and wrong['reason_code'] == 'APPROVAL_REQUIRED'
     assert payload.read_bytes() == payload_before and journal_path.read_bytes() == journal_before
+    purge_path = Path(before['cleanup']['purge_plan_path'])
+    original = journal['purge_plan']
+    different = dc.seal({**original, 'operation_id': '0' * 32})
+    dc.write_artifact(purge_path, different, replace=True)
+    blocked = mw.workflow(profile, mode='purge', request=request, approve_plan=plan['fingerprint'],
+                          Q=quarantine, records_dir=records, resume=receipts[0])
+    assert blocked['status'] == 'Blocked' and blocked['reason_code'] == 'JOURNAL_CHANGED', blocked
+    assert payload.read_bytes() == payload_before and journal_path.read_bytes() == journal_before
+    dc.write_artifact(purge_path, original, replace=True)
     result = mw.workflow(profile, mode='purge', request=request, approve_plan=plan['fingerprint'],
                          Q=quarantine, records_dir=records, resume=receipts[0])
     assert result['status'] == 'Passed', result

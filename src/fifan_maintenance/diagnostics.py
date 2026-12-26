@@ -12,7 +12,9 @@ class DiagnosticError(ValueError):
 
 
 _HINTS = {
+    'OUTPUT_INPUT_CONFLICT': 'Use distinct output files, separate from all inputs and other outputs.',
     'SOURCE_CHANGED': 'Re-read the changed source, then build a new preview.',
+    'REFERENCE_CHECKPOINT_OBSOLETE': 'Start a new reference-advance without --resume or --reference-fingerprint, using a fresh --output file.',
     'CURSOR_BINDING_MISMATCH': 'Keep the same source, profile and selectors; restart after source changes.',
     'HEADING_NOT_FOUND': 'Read the filtered outline and use its exact heading or section-id.',
     'SELECTOR_AMBIGUOUS': 'Use a unique source-bound section or exact original byte range.',

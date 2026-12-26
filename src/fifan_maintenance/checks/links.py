@@ -49,18 +49,20 @@ def run(ctx):
         if path not in documents:
             # Slugs belong to the full original document, even when historical
             # source links are hidden by an explicitly declared reading view.
-            fulltext = ctx.read_bytes(path).decode("utf-8")
             html_document = path.lower().endswith((".html", ".htm"))
-            full = parse(fulltext, html_document=html_document)
             views = task.get("views", []) if task else []
             if any(view.get("path") == path for view in views):
+                fulltext = ctx.read_bytes(path).decode("utf-8")
+                full = parse(fulltext, html_document=html_document)
                 from ..reading import select_view
                 current = parse(select_view(fulltext, path, views), html_document=html_document)
                 current.anchors = full.anchors
                 current.base_href = full.base_href
                 documents[path] = current
+            elif getattr(ctx, "markdown_prefetch", None) is not None:
+                documents[path] = ctx.parse_full_markdown(path, html_document=html_document)
             else:
-                documents[path] = full
+                documents[path] = parse(ctx.read_bytes(path).decode("utf-8"), html_document=html_document)
         return documents[path]
 
     for source, record in sorted(ctx.files.items()):

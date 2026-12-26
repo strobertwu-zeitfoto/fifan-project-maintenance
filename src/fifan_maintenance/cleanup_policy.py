@@ -870,11 +870,12 @@ def reference_inspection(profile, request=None, *, resume=None, expected_fingerp
     """Request-bound inspection only; operation entry points always rescan."""
     from .reference_batches import estimate, advance
     validate_profile_root(profile)
-    request = validate_request(profile, request) if request is not None else None
-    reader = _RetainedReferences(profile, request['items'] if request else [])
+    validated = validate_request(profile, request) if request is not None else None
+    reader = _RetainedReferences(profile, validated['items'] if validated else [])
     roots = reader.reference_roots()
     if estimate_only:
         return estimate(reader, roots)
-    result = advance(reader, roots, resume=resume, expected_fingerprint=expected_fingerprint, max_batches=max_batches)
+    result = advance(reader, roots, request=request, resume=resume,
+                     expected_fingerprint=expected_fingerprint, max_batches=max_batches)
     validate_profile_root(profile)
     return result

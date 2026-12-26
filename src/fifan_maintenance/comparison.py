@@ -80,7 +80,10 @@ def issue_identity(finding):
     if finding.get('check') == 'links':
         identity['kind'] = evidence.get('kind', '')
     else:
-        identity['evidence'] = _stable_evidence({key: value for key, value in evidence.items() if key not in {'target', 'normalized_target', 'resolved_target', 'anchor'}})
+        ignored = {'target', 'normalized_target', 'resolved_target', 'anchor'}
+        if finding['check'] == 'doc_contracts':
+            ignored.add('source_line')
+        identity['evidence'] = _stable_evidence({key: value for key, value in evidence.items() if key not in ignored})
     return hashlib.sha256(_canonical(identity).encode('utf-8')).hexdigest()
 
 

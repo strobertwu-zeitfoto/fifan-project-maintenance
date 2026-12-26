@@ -307,6 +307,71 @@ def _inspect(run):
     return result
 
 
+def _cleanup_journal_path(run, plan):
+    return str(run.records / ('cleanup-' + plan['operation_id']) / 'journal.json')
+
+
+def _load_cleanup_journal(run, plan, *, allow_missing=False):
+    progress = run.value['cleanup']
+    path = _cleanup_journal_path(run, plan)
+    if progress.get('operation_id') != plan['operation_id'] or progress.get('journal_path') != path:
+        _fail('JOURNAL_CHANGED')
+    if allow_missing and not run.exists(path):
+        return None
+    journal = run.load(path)
+    original = journal.get('quarantine_plan')
+    if (journal.get('operation_id') != plan['operation_id'] or journal.get('journal_path') != path
+            or not isinstance(original, dict) or original.get('fingerprint') != plan['fingerprint']):
+        _fail('JOURNAL_CHANGED')
+    return journal
+
+
+def _purge_plan(run, plan, journal, *, prepare=False):
+    from . import cleanup_operations as ops
+
+    progress = run.value['cleanup']
+    path = run.directory / 'purge-plan.json'
+    recorded = 'purge_plan_path' in progress or 'purge_fingerprint' in progress
+    if recorded:
+        if progress.get('purge_plan_path') != str(path) or not isinstance(progress.get('purge_fingerprint'), str):
+            _fail('JOURNAL_CHANGED')
+        candidate = run.load(path)
+    elif not prepare:
+        _fail('APPROVAL_REQUIRED')
+    elif run.exists(path):
+        candidate = run.load(path)
+    else:
+        # Only the original exact request's purge action and accepted loss
+        # authorize preparing a workflow purge.
+        candidate = ops.purge_preview(run.profile, journal, run.quarantine, run.records)
+    ops.validate_plan(run.profile, candidate)
+    if (candidate['kind'] != 'purge' or candidate['quarantine_operation_id'] != plan['operation_id']
+            or candidate['quarantine_fingerprint'] != plan['fingerprint'] or candidate['roots'] != plan['roots']
+            or candidate['journal_path'] != journal['journal_path']):
+        _fail('JOURNAL_CHANGED')
+    if candidate['authorization'] != {
+            'source': 'original_request', 'reference': plan['request']['approval']['reference'],
+            'quarantine_fingerprint': plan['fingerprint'], 'loss_accepted': True}:
+        _fail('APPROVAL_REQUIRED')
+    if recorded and candidate['fingerprint'] != progress['purge_fingerprint']:
+        _fail('JOURNAL_CHANGED')
+    ops._validate_purge_material(candidate, plan)
+    active = journal.get('purge_plan')
+    if active is not None:
+        if active != candidate:
+            _fail('JOURNAL_CHANGED')
+    elif (candidate['journal_fingerprint'] != journal['fingerprint']
+          or candidate['journal_identity'] != journal['record_owner']):
+        _fail('JOURNAL_CHANGED')
+    if not recorded:
+        progress['purge_plan_path'] = run.save('purge-plan', candidate)
+        progress['purge_fingerprint'] = candidate['fingerprint']
+        progress['intent'] = 'purge'
+        run.value['state'] = 'Purging'
+        run.checkpoint()
+    return candidate
+
+
 def _cleanup(run, supplied_plan):
     from . import cleanup_operations as ops
     progress = run.value['cleanup']
@@ -319,13 +384,13 @@ def _cleanup(run, supplied_plan):
         _require_cleanup_approval(run, plan)
         progress['plan_path'] = run.save('cleanup-plan', plan)
         progress['operation_id'] = plan['operation_id']
-        progress['journal_path'] = str(run.records / ('cleanup-' + plan['operation_id']) / 'journal.json')
+        progress['journal_path'] = _cleanup_journal_path(run, plan)
         progress['intent'] = 'quarantine'
         run.value['state'] = 'Cleaning'
         run.checkpoint()  # Every future apply retry is bound to this exact id.
     _require_cleanup_approval(run, plan)
+    journal = _load_cleanup_journal(run, plan, allow_missing=True)
     path = progress['journal_path']
-    journal = run.load(path) if run.exists(path) else None
     if journal is None:
         run.before_write()
         journal = ops.apply(run.profile, plan, run.quarantine, run.records, approve_plan=run.approval)
@@ -337,12 +402,12 @@ def _cleanup(run, supplied_plan):
         # An action plan/direction is durable before its continuation updates
         # state. Quarantined alone is not a terminal quarantine receipt here.
         if journal.get('direction') == 'purge' or journal.get('purge_plan') is not None:
-            if run.value['mode'] != 'purge' or 'purge_plan_path' not in progress:
+            if run.value['mode'] != 'purge':
                 _fail('APPROVAL_REQUIRED')
-            purge_plan = run.load(progress['purge_plan_path'])
+            _purge_plan(run, plan, journal)
             run.before_write()
             journal = ops.recover(run.profile, journal, run.quarantine, run.records,
-                                  approve_plan=run.approval, approve_purge=purge_plan['fingerprint'])
+                                  approve_plan=run.approval, approve_purge=progress['purge_fingerprint'])
         else:
             run.before_write()
             journal = ops.recover(run.profile, journal, run.quarantine, run.records, approve_plan=run.approval)
@@ -360,29 +425,16 @@ def _cleanup(run, supplied_plan):
         # been checkpointed before purge intent, never reconstructed afterward.
         _fail('MEASUREMENT_BASELINE_MISSING')
     if run.value['mode'] == 'purge' and journal['state'] != 'Purged':
-        if 'purge_plan_path' in progress:
-            purge_plan = run.load(progress['purge_plan_path'])
-        else:
-            existing = run.directory / 'purge-plan.json'
-            if run.exists(existing):
-                purge_plan = run.load(existing)
-            else:
-                # No new approval object: only the original exact request's
-                # purge action/loss permission can authorize this preparation.
-                purge_plan = ops.purge_preview(run.profile, journal, run.quarantine, run.records)
-            progress['purge_plan_path'] = run.save('purge-plan', purge_plan)
-            progress['purge_fingerprint'] = purge_plan['fingerprint']
-            progress['intent'] = 'purge'
-            run.value['state'] = 'Purging'
-            run.checkpoint()
+        purge_plan = _purge_plan(run, plan, journal, prepare=True)
         run.before_write()
         journal = ops.purge(run.profile, purge_plan, run.quarantine, run.records,
-                            approve_plan=purge_plan['fingerprint'])
+                            approve_plan=progress['purge_fingerprint'])
         checked = ops.verify(run.profile, journal, run.quarantine, run.records)
         run.expect(checked, 'Purged')
         if journal.get('state') != 'Purged':
             _fail('MAINTENANCE_STAGE_INCOMPLETE')
     if journal['state'] == 'Purged':
+        _purge_plan(run, plan, journal)
         _measurement(run, 'T2', plan, journal)
     run.value['cleanup_state'] = journal['state']
     run.value['cleanup_status'] = checked['status']
@@ -704,8 +756,10 @@ def _verify_completed(run):
             from . import cleanup_operations as ops
             plan = run.load(run.value['cleanup']['plan_path'])
             _require_cleanup_approval(run, plan)
-            journal = run.load(run.value['cleanup']['journal_path'])
+            journal = _load_cleanup_journal(run, plan)
             expected = 'Purged' if run.value['mode'] == 'purge' else 'Quarantined'
+            if expected == 'Purged':
+                _purge_plan(run, plan, journal)
             run.expect(ops.verify(run.profile, journal, run.quarantine, run.records), expected)
         after = run.value['after']
         if after is not None:

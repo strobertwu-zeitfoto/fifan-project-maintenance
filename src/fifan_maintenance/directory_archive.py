@@ -551,12 +551,18 @@ def _failure(record, profile, error):
 
 
 def apply(profile, plan, archive_root, records_dir):
+    return _apply(profile, plan, archive_root, records_dir)
+
+
+def _apply(profile, plan, archive_root, records_dir, *, require_unstarted=False):
     archive, records = common.external_roots(profile, archive_root, records_dir)
     plan = _artifact(profile, plan)
     with _locks(profile, archive, records):
         _validate_plan(profile, plan, archive, records)
         journal_path = records / (plan['operation_id'] + '.directory.json')
         if _exists(records, journal_path.name):
+            if require_unstarted:
+                raise DirectoryError('JOURNAL_CHANGED', 'archive journal appeared during workflow resume')
             record = _load_journal(profile, journal_path, archive, records)
             if record['plan']['fingerprint'] != plan['fingerprint']:
                 raise DirectoryError('JOURNAL_INVALID', 'operation id belongs to another plan')
@@ -568,6 +574,9 @@ def apply(profile, plan, archive_root, records_dir):
         if material != plan['impact_material_sha256']:
             raise DirectoryError('SOURCE_CHANGED', 'archive impact or closure evidence changed')
         budget = common.HashBudget(profile.budgets)
+        # Both direct apply and workflow resume must reject orphaned staging
+        # before creating a replacement journal for the same operation.
+        _verify_unstarted_records(profile, plan['operation_id'], records, budget)
         for batch in plan['batches']:
             if _exists(archive, batch['destination']):
                 raise DirectoryError('DESTINATION_EXISTS', 'archive destination already exists')
@@ -579,6 +588,36 @@ def apply(profile, plan, archive_root, records_dir):
                                for i in range(len(plan['batches']))]}
         _save(record, profile, initial=True)
         return _archive_continue(profile, record, archive, records, observations=[{'location': 'Source', 'locator_staged': False} for _ in plan['batches']], budget=budget)
+
+
+def _verify_unstarted(profile, plan, archive_root, records_dir):
+    """Verify a prepared workflow plan without applying it or creating a journal."""
+    archive, records = common.external_roots(profile, archive_root, records_dir)
+    with _locks(profile, archive, records):
+        _validate_plan(profile, plan, archive, records)
+        budget = common.HashBudget(profile.budgets)
+        _verify_unstarted_records(profile, plan['operation_id'], records, budget)
+        for batch in plan['batches']:
+            if not _exists(profile.root, batch['source']):
+                raise DirectoryError('SOURCE_CHANGED', 'prepared archive source is missing')
+            _match_manifest(profile, profile.root, batch['source'], batch, budget)
+            if _exists(archive, batch['destination']):
+                raise DirectoryError('DESTINATION_EXISTS', 'prepared archive destination is occupied')
+
+
+def _verify_unstarted_records(profile, operation, records, budget):
+    if _exists(records, operation + '.directory.json'):
+        raise DirectoryError('JOURNAL_CHANGED', 'archive journal appeared during workflow resume')
+    # Engine mutations follow the initial journal and leave either a
+    # moved payload or a locator (including a retained restore locator).
+    prefix = operation + '.locator-'
+    with common.open_dir(records) as fd, os.scandir(fd) as children:
+        for count, child in enumerate(children, 1):
+            budget.check_time()
+            if count > profile.budgets['max_entries']:
+                raise DirectoryError('BUDGET_EXHAUSTED', 'archive records scan exceeds entry budget')
+            if child.name.casefold().startswith(prefix):
+                raise DirectoryError('JOURNAL_INVALID', 'archive locator staging exists without its journal')
 
 
 def _archive_continue(profile, record, archive, records, observations=None, budget=None):

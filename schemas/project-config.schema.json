@@ -166,6 +166,27 @@
       "minimum": 1,
       "default": 90
     },
+    "documentation_contracts": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "properties": {
+          "kind": {"enum": ["cli", "default", "version"]},
+          "document": {"type": "string", "minLength": 1},
+          "source": {"type": "string", "minLength": 1},
+          "symbol": {"type": "string", "minLength": 1},
+          "executable": {"type": "string", "minLength": 1},
+          "prefix": {"type": "string", "minLength": 1},
+          "pointer": {"type": "string"}
+        },
+        "required": ["kind", "document", "source"],
+        "if": {"properties": {"kind": {"const": "cli"}}},
+        "then": {"required": ["executable"], "not": {"anyOf": [{"required": ["prefix"]}, {"required": ["pointer"]}]}},
+        "else": {"required": ["prefix", "pointer"], "not": {"required": ["executable"]}},
+        "additionalProperties": false
+      }
+    },
     "documents": {
       "type": "object",
       "default": {

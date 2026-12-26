@@ -103,6 +103,39 @@ class Context:
     _primary_bytes: int = field(default=0, init=False, repr=False)
     _reference_bytes: int = field(default=0, init=False, repr=False)
 
+    markdown_prefetch: dict | None = field(default=None, repr=False)
+    markdown_prefetch_bytes: int = field(default=0, init=False, repr=False)
+    _markdown_cache: dict = field(default_factory=dict, init=False, repr=False)
+    _prefetched_bytes: int = field(default=0, init=False, repr=False)
+
+    @staticmethod
+    def file_stamp(info):
+        return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+    def parse_full_markdown(self, rel, *, html_document=False):
+        from .adapters.markdown import parse
+        if self.markdown_prefetch is None or html_document:
+            return parse(self.read_bytes(rel).decode("utf-8"), html_document=html_document)
+        import base64
+        entry = self.markdown_prefetch.get(rel)
+        if entry is not None:
+            limit = self._body_read_limit(rel)
+            info = self.metadata(rel)
+            if entry[0] == self.file_stamp(info):
+                size = info.st_size
+                if size > limit:
+                    raise ValueError("file exceeds read limit")
+                # Each check pays for the body it inspects, even when the
+                # inventory already fetched it and the sibling parsed it.
+                self._charge_read(rel, size)
+                self._prefetched_bytes += size
+                doc = self._markdown_cache.get(rel)
+                if doc is None:
+                    doc = parse(base64.b64decode(entry[1], validate=True).decode("utf-8"))
+                    self._markdown_cache[rel] = doc
+                return doc
+        return parse(self.read_bytes(rel).decode("utf-8"))
+
     def resolve(self, rel: str) -> Path:
         from .project import safe_path, relative_parts
         from .inventory import excluded
@@ -162,30 +195,36 @@ class Context:
         task = self.config.get("_task")
         return not task or rel in task["sources"] or matches(rel, task.get("reference_bodies", []))
 
-    def read_bytes(self, rel: str) -> bytes:
-        from .project import read_bytes
+    def _body_read_limit(self, rel: str) -> int:
         self.resolve(rel)
         if not self.body_allowed(rel):
             raise ValueError("reference body outside task scope")
         remaining = self.config.get("max_total_bytes", 64 * 1024 * 1024) - self._read_total
         if remaining <= 0:
             raise ValueError("check read budget exhausted")
+        return min(self.config["max_file_bytes"], remaining)
+
+    def _charge_read(self, rel: str, size: int) -> None:
+        self._read_total += size
+        if self.config.get("_task") and rel not in self.config["_task"]["sources"]:
+            self._reference_bytes += size
+        else:
+            self._primary_bytes += size
+
+    def read_bytes(self, rel: str) -> bytes:
+        from .project import read_bytes
+        limit = self._body_read_limit(rel)
         overlay = self.config.get("_overlay", {})
         if rel in overlay:
             import base64
             if overlay[rel] is None:
                 raise FileNotFoundError(rel)
-            if overlay_content_size(overlay[rel]) > min(self.config["max_file_bytes"], remaining):
+            if overlay_content_size(overlay[rel]) > limit:
                 raise ValueError("overlay exceeds read budget")
             data = base64.b64decode(overlay[rel], validate=True)
-        else:
-            data = read_bytes(self.root, rel, min(self.config["max_file_bytes"], remaining))
-        self._read_total += len(data)
-        if self.config.get("_task") and rel not in self.config["_task"]["sources"]:
-            self._reference_bytes += len(data)
-        else:
-            self._primary_bytes += len(data)
-        return data
+            self._charge_read(rel, len(data))
+            return data
+        return read_bytes(self.root, rel, limit, probe=False, on_read=lambda size: self._charge_read(rel, size))
 
     def read_text(self, rel: str) -> str:
         text = self.read_bytes(rel).decode("utf-8")

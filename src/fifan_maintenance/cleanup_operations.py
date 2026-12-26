@@ -1150,6 +1150,17 @@ def _purge_authorization(record, approval):
     return {'source': 'new_approval', **approval}
 
 
+def _validate_purge_material(plan, original):
+    qualification = plan['qualification']
+    dc.validate_seal(qualification)
+    if (qualification.get('status') != 'Passed'
+            or plan['material_sha256'] != qualification.get('material_sha256')
+            or plan['material_sha256'] != dc.digest(qualification.get('material'))):
+        raise Error('ARTIFACT_INVALID', 'purge qualification binding differs')
+    if plan['material_sha256'] != original['material_sha256']:
+        raise Error('SOURCE_CHANGED', 'purge material differs from the original quarantine')
+
+
 def _validate_purge(profile, plan, record):
     _action_binding(profile, plan, record)
     if plan['kind'] != 'purge' or plan['order'] != _purge_order(record['quarantine_plan']):
@@ -1165,9 +1176,7 @@ def _validate_purge(profile, plan, record):
         raise Error('ARTIFACT_INVALID', 'unknown purge authorization source')
     if expected != authorization:
         raise Error('ARTIFACT_INVALID', 'purge authorization binding differs')
-    dc.validate_seal(plan['qualification'])
-    if plan['qualification'].get('status') != 'Passed' or plan['material_sha256'] != plan['qualification'].get('material_sha256') or plan['material_sha256'] != dc.digest(plan['qualification'].get('material')):
-        raise Error('ARTIFACT_INVALID', 'purge qualification binding differs')
+    _validate_purge_material(plan, record['quarantine_plan'])
 
 
 def _reserve_purge_record(profile, record, plan):

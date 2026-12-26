@@ -61,15 +61,19 @@ def run_bounded(command, *, input, timeout, env=None, cwd=None, output_limit=8 *
     threads = [threading.Thread(target=write, daemon=True), threading.Thread(target=read, args=(process.stdout, "stdout", output_limit), daemon=True), threading.Thread(target=read, args=(process.stderr, "stderr", 65536), daemon=True)]
     for thread in threads:
         thread.start()
+    timed_out = None
     try:
         process.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as error:
         stop()
         process.wait()
-        raise
+        timed_out = error
     finally:
         for thread in threads:
             thread.join(timeout=1)
+    if timed_out is not None:
+        timed_out.output = b"".join(outputs["stdout"])
+        raise timed_out
     if overflow.is_set():
         raise ValueError("subprocess output budget exhausted")
     return subprocess.CompletedProcess(command, process.returncode, b"".join(outputs["stdout"]), b"".join(outputs["stderr"]))

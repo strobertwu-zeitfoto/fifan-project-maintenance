@@ -15,6 +15,7 @@ from . import directory_common as dc
 
 LIMITS = {'max_batches': 1000, 'max_total_bytes': 8 * dc.GiB,
           'max_total_files': 1000000, 'max_total_seconds': 3600}
+SESSION_SCHEMA_VERSION = 2
 
 
 def validate_options(value):
@@ -118,7 +119,7 @@ def estimate(reader, roots):
                     'body_bytes_read': 0, 'elapsed_seconds': time.monotonic() - started})
 
 
-def advance(reader, roots, *, resume=None, expected_fingerprint=None, max_batches=1):
+def advance(reader, roots, *, request=None, resume=None, expected_fingerprint=None, max_batches=1):
     """Advance an inspection session. Partial is never complete coverage.
 
     max_batches=None is reserved for an in-memory full scan by qualification.
@@ -131,23 +132,36 @@ def advance(reader, roots, *, resume=None, expected_fingerprint=None, max_batche
     options = validate_options(reader.profile.data.get('reference_batching'))
     if max_batches is not None and (type(max_batches) is not int or not 1 <= max_batches <= options['max_batches']):
         raise dc.DirectoryError('INVALID_INPUT', 'invalid batch advance count')
-    entries, infos, walk = _inventory(reader, roots)
-    final_inventory_budget = _check_metadata_budget(reader.profile, entries, walk.work_entries)
-    groups = _partition(reader.profile, entries, options)
-    inventory_seconds = time.monotonic() - started
-    binding = {'root': str(reader.profile.root), 'root_identity': list(reader.profile._root_identity),
-               'profile_sha256': reader.profile.sha256, 'config_sha256': dc.digest(reader.profile.config),
-               'engine_sha256': _engine(), 'sources': list(reader.sources), 'roots': sorted(roots),
-               'inventory': entries, 'batch_paths': groups}
-    chunks = []
+    # Sources alone do not bind the inspection intent, which can also contain
+    # approval, destination and closure details. Persist only its digest.
+    request_sha256 = dc.digest(request)
     if resume is not None:
         if not isinstance(resume, dict) or len(dc.canonical(resume)) > reader.profile.budgets['max_artifact_bytes']:
             raise dc.DirectoryError('ARTIFACT_INVALID')
         dc.validate_seal(resume)
         if not expected_fingerprint or resume['fingerprint'] != expected_fingerprint:
             raise dc.DirectoryError('ARTIFACT_INVALID', 'resume requires the exact retained receipt fingerprint')
-        if (resume.get('kind') != 'reference-session' or resume.get('binding') != binding
-                or not isinstance(resume.get('batches'), list)):
+        version = resume.get('schema_version')
+        if resume.get('kind') != 'reference-session' or type(version) is not int:
+            raise dc.DirectoryError('ARTIFACT_INVALID', 'invalid reference checkpoint format')
+        if version == 1:
+            raise dc.DirectoryError('REFERENCE_CHECKPOINT_OBSOLETE', 'start a new reference-advance without --resume')
+        if version != SESSION_SCHEMA_VERSION or not isinstance(resume.get('binding'), dict):
+            raise dc.DirectoryError('ARTIFACT_INVALID', 'invalid reference checkpoint format')
+        if resume['binding'].get('request_sha256') != request_sha256:
+            raise dc.DirectoryError('SOURCE_CHANGED', 'reference session request changed')
+    entries, infos, walk = _inventory(reader, roots)
+    final_inventory_budget = _check_metadata_budget(reader.profile, entries, walk.work_entries)
+    groups = _partition(reader.profile, entries, options)
+    inventory_seconds = time.monotonic() - started
+    binding = {'root': str(reader.profile.root), 'root_identity': list(reader.profile._root_identity),
+               'profile_sha256': reader.profile.sha256, 'config_sha256': dc.digest(reader.profile.config),
+               'engine_sha256': _engine(), 'request_sha256': request_sha256,
+               'sources': list(reader.sources), 'roots': sorted(roots),
+               'inventory': entries, 'batch_paths': groups}
+    chunks = []
+    if resume is not None:
+        if resume['binding'] != binding or not isinstance(resume.get('batches'), list):
             raise dc.DirectoryError('SOURCE_CHANGED', 'reference session scope, engine or file state changed')
         chunks = deepcopy(resume['batches'])
         if (len(chunks) > len(groups) or resume.get('next_batch') != len(chunks)
@@ -218,7 +232,7 @@ def advance(reader, roots, *, resume=None, expected_fingerprint=None, max_batche
         raise dc.DirectoryError('SOURCE_CHANGED')
     _check_metadata_budget(reader.profile, entries, walk.work_entries, final_work=final_walk.work_entries)
     complete = len(chunks) == len(groups)
-    result = dc.seal({'schema_version': 1, 'kind': 'reference-session', 'binding': binding,
+    result = dc.seal({'schema_version': SESSION_SCHEMA_VERSION, 'kind': 'reference-session', 'binding': binding,
                       'status': 'Passed' if complete else 'Partial', 'complete': complete,
                       'batches': chunks, 'next_batch': len(chunks), 'batch_count': len(groups),
                       'inspection_only': True, 'mutation_authorized': False,
