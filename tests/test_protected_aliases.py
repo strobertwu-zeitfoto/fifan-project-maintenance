@@ -68,7 +68,7 @@ def test_exclude_aliases_still_only_restrict_reads_not_old_write_semantics(tmp_p
     assert config['exclude'] == ['ordinary.md']
 
 
-@pytest.mark.parametrize('alias', ['.VENV/inside', '.VENV39/inside', '.VENV315/inside', '.FIFAN-MAINTENANCE.JSON', 'LIBRARY/private'])
+@pytest.mark.parametrize('alias', ['.VENV/inside', '.VENV39/inside', '.VENV313/inside', '.VENV315/inside', '.FIFAN-MAINTENANCE.JSON', 'LIBRARY/private'])
 def test_old_write_protection_compares_aliases_but_preserves_raw_path_validation(tmp_path, alias):
     with pytest.raises(ValueError, match='protected'):
         changes._relative(alias, load_config(tmp_path))

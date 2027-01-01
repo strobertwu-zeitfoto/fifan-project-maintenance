@@ -2,14 +2,14 @@
 from __future__ import annotations
 
 import copy
-import os
+from .platform_io import os
 import stat
 import time
 from pathlib import Path
 
 from .inventory import matches
 from .models import Context, FileRecord, Finding
-from .project import fingerprint, relative_parts, strict_json, read_bytes
+from .project import require_external, fingerprint, relative_parts, strict_json, read_bytes
 
 HARD_LIMITS = {"max_files": 100000, "max_file_bytes": 16 * 1024 * 1024,
                "max_total_bytes": 256 * 1024 * 1024, "max_seconds": 300,
@@ -21,9 +21,8 @@ FIELDS_V2 = FIELDS | {"goal", "measurement", "history_budget", "parent_binding"}
 
 def load_task_profile(root, profile):
     path = Path(profile).expanduser().absolute()
-    if path.resolve().is_relative_to(root):
-        raise ValueError("task profile must be outside project")
-    task = strict_json(read_bytes(path.parent.resolve(strict=True), path.name, 262144))
+    require_external(root, path)
+    task = strict_json(read_bytes(path.parent if os.name == "nt" else path.parent.resolve(strict=True), path.name, 262144))
     if not isinstance(task, dict) or type(task.get("schema_version")) is not int or task["schema_version"] not in (1, 2):
         raise ValueError("unsupported task profile")
     allowed = FIELDS if task["schema_version"] == 1 else FIELDS_V2
@@ -280,7 +279,7 @@ def historical_metadata(ctx, max_seconds=None):
         # handles instead, retaining the same project/protection boundary as stat.
         ctx.resolve(rel)
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        fd = os.open('/', flags)
+        fd = os.open(ctx.root.anchor, flags)
         try:
             for part in ctx.root.absolute().parts[1:] + tuple(relative_parts(rel)):
                 next_fd = os.open(part, flags, dir_fd=fd)

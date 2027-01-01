@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import fnmatch
 import hashlib
-import os
+from .platform_io import os
 import stat
 import time
 import unicodedata
@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .models import Context, FileRecord, Finding, overlay_content_size
 
-ALWAYS_EXCLUDED = {".git", ".venv", ".venv39", ".venv315", "__pycache__", ".pytest_cache", "node_modules", "Library", "Temp", "Obj", "Logs", ".fifan-maintenance"}
+ALWAYS_EXCLUDED = {".git", ".venv", ".venv39", ".venv313", ".venv315", "__pycache__", ".pytest_cache", "node_modules", "Library", "Temp", "Obj", "Logs", ".fifan-maintenance"}
 
 
 def historical(path: str) -> bool:
@@ -37,7 +37,7 @@ def excluded(path, config):
     """One protection predicate for bodies, metadata and Git-name reporting."""
     path = protection_key(path)
     parts = path.split('/')
-    if any(part in {'.git', '.venv', '.venv39', '.venv315', '.env'} or part.startswith('.env.') for part in parts):
+    if any(part in {'.git', '.venv', '.venv39', '.venv313', '.venv315', '.env'} or part.startswith('.env.') for part in parts):
         return True
     patterns = [protection_key(pattern) for pattern in config.get('exclude', []) + config.get('protected', [])]
     prefixes = ['/'.join(parts[:index]) for index in range(1, len(parts) + 1)]

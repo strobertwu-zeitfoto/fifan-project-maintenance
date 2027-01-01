@@ -4,20 +4,22 @@ import argparse
 import difflib
 import hashlib
 import json
-import os
+from .platform_io import os
 import secrets
 import sys
 from pathlib import Path
 
 from . import __version__, changes
 from .engine import compare_state, run
-from .project import load_config, project_root, read_bytes, strict_json
+from .project import require_external, load_config, pinned_project, read_bytes, strict_json
 from .reporting import redacted, render
 
 
 def input_json(path, *, outside=None):
     path = Path(path).expanduser().absolute()
-    parent = path.parent.resolve(strict=True)
+    if os.name == "nt":
+        os.validate_path(path)
+    parent = path.parent if os.name == "nt" else path.parent.resolve(strict=True)
     if outside is not None and any(directory.samefile(outside) for directory in (parent, *parent.parents)):
         raise ValueError("comparison materials must be outside the inspected project")
     value = strict_json(read_bytes(parent, path.name, 16 * 1024 * 1024))
@@ -28,9 +30,9 @@ def input_json(path, *, outside=None):
 def output_file(value, text, root):
     """Explicit output is outside the inspected project; never follow output links."""
     path = Path(value).expanduser().absolute()
-    if path.resolve().is_relative_to(root):
-        raise ValueError("output must be outside the inspected project")
-    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    require_external(root, path)
+    fd = os.open(path.anchor, os.O_RDONLY | os.O_DIRECTORY)
+    owned = None
     temp = ".fifan-" + secrets.token_hex(12)
     try:
         for name in path.parts[1:-1]:
@@ -50,16 +52,22 @@ def output_file(value, text, root):
             pass
         out = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=fd)
         with os.fdopen(out, "wb") as stream:
+            owned = os.fstat(stream.fileno())
             stream.write(text.encode("utf-8"))
             stream.flush()
             os.fsync(stream.fileno())
+        if not os.path.samestat(owned, os.stat(temp, dir_fd=fd, follow_symlinks=False)):
+            raise ValueError("output temporary changed before publication")
         os.replace(temp, path.name, src_dir_fd=fd, dst_dir_fd=fd)
+        owned = None
     finally:
         try:
-            os.unlink(temp, dir_fd=fd)
+            if owned is not None and os.path.samestat(owned, os.stat(temp, dir_fd=fd, follow_symlinks=False)):
+                os.unlink(temp, dir_fd=fd)
         except FileNotFoundError:
             pass
-        os.close(fd)
+        finally:
+            os.close(fd)
 
 
 def parser():
@@ -183,40 +191,69 @@ def compilation_summary(value):
     return {'status': value.get('status'), 'input_version': value.get('input_version'), 'output_version': value.get('output_version'), 'operations': len(operations), 'patches': sum(len(item.get('patches', [])) for item in operations), 'archive_proofs': len(value.get('archive_proofs', []))}
 
 
-def _check_preview_paths(args, root):
-    """Validate all requested outputs before publishing even the first artifact."""
+def _check_outputs(root, inputs, outputs):
+    """Reject collisions across all artifacts before publishing the first one."""
     from .diagnostics import DiagnosticError
     from .inventory import protection_key
 
-    paths = [Path(value).expanduser().resolve(strict=True)
-             for value in (args.request, args.task_profile) if value is not None]
-    for value in (args.plan, args.diff_output, args.receipt):
+    def key_for(path):
+        # On Darwin two native paths can name the same parent before either
+        # output exists (e.g. APFS firmlinks). Resolve the existing prefix by FD.
+        if sys.platform == 'darwin':
+            from .directory_common import canonical_destination
+            path = canonical_destination(path)
+        return Path(protection_key(str(path)))
+
+    occupied = []
+    for value in inputs:
+        if value is not None:
+            path = Path(value).expanduser().absolute()
+            if os.name == 'nt':
+                os.validate_path(path)
+            path = path.resolve(strict=True)
+            occupied.append((path, key_for(path)))
+    for value in outputs:
         if value is None:
             continue
         path = Path(value).expanduser().absolute()
-        if ".." in path.parts or any(part.is_symlink() for part in (path, *path.parents)):
-            raise ValueError("noncanonical or symlink preview output")
+        require_external(root, path)
         if any(parent.exists() and not parent.is_dir() for parent in path.parents):
-            raise ValueError("preview output ancestor is not a directory")
-        path = path.resolve()
-        if path.is_relative_to(root) or (path.exists() and not path.is_file()):
-            raise ValueError("preview output must be a regular file outside project")
-        key = Path(protection_key(str(path)))
-        for other in paths:
-            other_key = Path(protection_key(str(other)))
-            if (key.is_relative_to(other_key) or other_key.is_relative_to(key)
+            raise ValueError("output ancestor is not a directory")
+        if path.exists() and (not path.is_file() or os.name == 'nt' and not os.access(path, os.W_OK)):
+            raise ValueError("output must be a writable regular file")
+        key = key_for(path)
+        for other, prior in occupied:
+            if (key.is_relative_to(prior) or prior.is_relative_to(key)
                     or path.exists() and other.exists() and path.samefile(other)):
                 raise DiagnosticError("OUTPUT_INPUT_CONFLICT")
-        paths.append(path)
+        occupied.append((path, key))
 
 
-def save_preview_receipt(value, args, root, required=False):
-    path = args.receipt
-    if path is None and required:
+def _check_report_paths(args, root):
+    fields = ('task_profile', 'parent_profile', 'request', 'plan', 'before',
+              'after', 'input', 'goal_profile', 'measure_request')
+    inputs = [getattr(args, field, None) for field in fields]
+    inputs.extend(getattr(args, 'records_dir', []))
+    _check_outputs(root, inputs, (args.output, getattr(args, 'state', None)))
+
+
+def _check_preview_paths(args, root):
+    _check_outputs(root, (args.request, args.task_profile), (args.plan, args.diff_output, args.receipt))
+
+
+def _prepare_receipt(args, root, required):
+    if args.receipt is None and required:
         plan = Path(args.plan).expanduser().absolute()
         path = str(plan.with_name(plan.name + '.receipt-' + secrets.token_hex(12) + '.json'))
         if Path(path).exists() or Path(path).is_symlink():
             raise ValueError('receipt destination exists')
+        args.receipt = path
+        _check_preview_paths(args, root)
+
+
+def save_preview_receipt(value, args, root, required=False):
+    _prepare_receipt(args, root, required)
+    path = args.receipt
     if path is not None:
         from .reading import _redact
         content = json.dumps(_redact(value), ensure_ascii=False, indent=2)
@@ -226,14 +263,21 @@ def save_preview_receipt(value, args, root, required=False):
     return path
 
 def main(argv=None):
+    if os.name == "nt":
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure"):
+                stream.reconfigure(encoding="utf-8")
     args = parser().parse_args(argv)
     from contextlib import ExitStack
     read_scopes = ExitStack()
     try:
         if getattr(args, "request", None) == "":
             raise ValueError("empty request path")
-        root = project_root(args.project)
+        root = read_scopes.enter_context(pinned_project(args.project))
         config = load_config(root)
+        if args.command in {'profile', 'archive-coverage', 'history', 'check', 'inventory', 'compare', 'report'}:
+            if getattr(args, 'output', None) is not None or getattr(args, 'state', None) is not None:
+                _check_report_paths(args, root)
         if args.command == 'advisory':
             from .advisory_cli import run as run_advisory
             return run_advisory(root, config, args)
@@ -468,6 +512,7 @@ def main(argv=None):
                 # Explicitly declared future external records must be measured
                 # before preview itself creates its plan, diff or receipt.
                 before_measure = measure(root, measurement_config, measurement)
+            _prepare_receipt(args, root, compilation is not None or before_measure is not None)
             output_file(args.plan, json.dumps(plan, ensure_ascii=True, indent=2), root)
             from .reading import bounded_json
             proposed = changes.overlay(root, plan, config)
@@ -503,7 +548,7 @@ def main(argv=None):
             record = changes.apply(root, input_json(args.plan), config, Path(args.operations_dir))
             print(json.dumps({"status": record.get("status"), "journal": record.get("journal_path")}, ensure_ascii=False))
         elif args.command == "verify":
-            record = changes.verify(root, input_json(args.journal), config)
+            record = changes.verify(root, changes.load_journal(root, args.journal, config), config)
             print(json.dumps(record, ensure_ascii=False))
             return 0 if record.get("status") == "Passed" else 1
         else:

@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import copy
 import fnmatch
-import os
 from pathlib import Path
 import re
 import stat
@@ -16,6 +15,7 @@ import time
 from dataclasses import dataclass, field
 
 from . import directory_common as dc
+from .platform_io import os
 from .directory_census import _References, _references_to, _Walk
 
 KINDS = {'old_build', 'completed_log', 'disposable_output'}

@@ -6,10 +6,11 @@ import hashlib
 import stat
 import time
 from datetime import datetime, timezone
+from .platform_io import os
 from pathlib import Path
 
 from .models import Context
-from .project import fingerprint, relative_parts
+from .project import fingerprint, relative_parts, require_external
 
 DOMAINS = ('active', 'current_views', 'reused_archives', 'new_archives', 'external_records')
 STORAGE_ROLES = ('active', 'reused_archives', 'new_archives', 'external_records')
@@ -23,9 +24,11 @@ def _now():
 
 def _root(value):
     path = Path(value).absolute()
+    if os.name == "nt":
+        os.validate_path(path)
     if any(p.is_symlink() for p in (path, *path.parents)) or not path.is_dir():
         raise ValueError('measurement root must be a real directory without symlink ancestors')
-    return path.resolve(strict=True)
+    return path if os.name == "nt" else path.resolve(strict=True)
 
 
 def _unknown():
@@ -73,8 +76,8 @@ def measure(root, config, request):
     if str(root) in allowed:
         raise ValueError('external root must be outside project')
     for p in allowed:
-        if Path(p).is_relative_to(root) or root.is_relative_to(Path(p)):
-            raise ValueError('external roots must not overlap the project')
+        require_external(root, Path(p))
+        require_external(Path(p), root)
     config_sha = fingerprint({k: v for k, v in config.items() if k != '_overlay'})
     contexts = {str(root): Context(root, {}, copy.deepcopy(config))}
     for p in allowed:

@@ -8,12 +8,12 @@ is performed here.
 from __future__ import annotations
 
 from datetime import datetime, timezone
-import os
 from pathlib import Path
 import stat
 import time
 
 from . import directory_common as dc
+from .platform_io import os
 
 FORMAT = 'fifan-cleanup-report'
 DOMAINS = ('project_payload', 'quarantine_payload', 'records')
@@ -456,9 +456,7 @@ def history(profile, records_dir, *, max_records=1000, max_bytes=64 * 1024 * 102
                         _error('BUDGET_EXHAUSTED')
                     rel = name + '/journal.json'
                     try:
-                        info = dc.stat_entry(rec, rel)
-                        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                            _error('PROTECTED_PATH')
+                        info = operations._journal_info(rec, rel)
                         limit = min(profile.budgets['max_artifact_bytes'], max_bytes - used)
                         if info.st_size > limit:
                             _error('BUDGET_EXHAUSTED')
@@ -475,13 +473,10 @@ def history(profile, records_dir, *, max_records=1000, max_bytes=64 * 1024 * 102
                         # Verify owned REC metadata without a second, independently
                         # budgeted body read. Embedded Q/source paths are never opened.
                         owner = value['record_owner']
-                        if (info.st_dev, info.st_ino) != (owner['device'], owner['inode']) or stat.S_IMODE(info.st_mode) != 0o600:
+                        if (info.st_dev, info.st_ino) != (owner['device'], owner['inode']):
                             _error('JOURNAL_CHANGED')
-                        directory = dc.stat_entry(rec, name)
-                        expected_owner = value['record_directory']
-                        if (directory.st_dev, directory.st_ino, stat.S_IMODE(directory.st_mode)) != (expected_owner['device'], expected_owner['inode'], 0o700):
-                            _error('OWNERSHIP_CHANGED')
-                        fresh = dc.stat_entry(rec, rel)
+                        operations._assert_owner(rec / name, value['record_directory'])
+                        fresh = operations._journal_info(rec, rel)
                         if (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns) != (fresh.st_dev, fresh.st_ino, fresh.st_size, fresh.st_mtime_ns, fresh.st_ctime_ns):
                             _error('JOURNAL_CHANGED')
                         if value['journal_path'] != str(rec / rel) or value['quarantine_plan']['roots']['records'] != identity:

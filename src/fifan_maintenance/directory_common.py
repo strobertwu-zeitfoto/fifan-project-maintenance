@@ -8,10 +8,8 @@ from __future__ import annotations
 import copy
 import ctypes
 import errno
-import fcntl
 import hashlib
 import json
-import os
 import secrets
 import stat
 import sys
@@ -24,6 +22,7 @@ from pathlib import Path
 from .changes import _project_lock
 from .diagnostics import DiagnosticError
 from .inventory import excluded
+from .platform_io import fcntl, os
 from .project import read_bytes, relative_parts, strict_json
 
 MiB = 1024 * 1024
@@ -117,9 +116,24 @@ def _absolute(path):
     if not isinstance(path, (str, os.PathLike)):
         raise DirectoryError('INVALID_INPUT', 'absolute path required')
     text = os.fspath(path)
-    if not isinstance(text, str) or not text or '\x00' in text or '\\' in text:
+    if not isinstance(text, str) or not text or '\x00' in text:
         raise DirectoryError('INVALID_INPUT', 'invalid absolute path')
     result = Path(text)
+    if os.name == 'nt':
+        native = text.replace('\\', '/')
+        if (not result.is_absolute() or len(result.drive) != 2
+                or result.drive[0] not in 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz'
+                or native[:3].lower() != result.anchor.replace('\\', '/').lower()):
+            raise DirectoryError('PROTECTED_PATH', 'a local drive-absolute path is required')
+        components = native[3:].split('/') if len(native) > 3 else ()
+        try:
+            for part in components:
+                os.validate_component(part)
+        except (ValueError, OSError) as error:
+            raise DirectoryError('PROTECTED_PATH', 'absolute path must be canonical') from error
+        return result
+    if '\\' in text:
+        raise DirectoryError('INVALID_INPUT', 'invalid absolute path')
     if not result.is_absolute() or any(p in {'.', '..', ''} for p in text.split('/')[1:]) and text != '/':
         raise DirectoryError('PROTECTED_PATH', 'absolute path must be canonical')
     return result
@@ -139,7 +153,7 @@ def _open_directory(path):
     if not hasattr(os, 'O_NOFOLLOW') or os.open not in os.supports_dir_fd:
         raise DirectoryError('SAFE_IO_UNAVAILABLE', 'descriptor-relative IO unavailable')
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    fd = os.open('/', flags)
+    fd = os.open(path.anchor, flags)
     try:
         for part in path.parts[1:]:
             nxt = os.open(part, flags, dir_fd=fd)
@@ -152,6 +166,11 @@ def _open_directory(path):
 
 
 def _fd_path(fd):
+    if os.name == 'nt':
+        try:
+            return _absolute(os.fd_path(fd))
+        except OSError as error:
+            raise DirectoryError('SAFE_IO_UNAVAILABLE', 'native canonical FD path lookup failed') from error
     # Verified against the local Darwin SDK sys/fcntl.h and sys/syslimits.h:
     # F_GETPATH=50, PATH_MAX=1024. This asks the kernel, not a directory listing.
     if sys.platform != 'darwin':
@@ -177,7 +196,7 @@ def canonical_destination(path, allow_missing_parents=True):
     if type(allow_missing_parents) is not bool:
         raise DirectoryError('INVALID_INPUT', 'invalid missing-parent policy')
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    fd = os.open('/', flags)
+    fd = os.open(path.anchor, flags)
     try:
         parts = path.parts[1:]
         for index, part in enumerate(parts):
@@ -200,6 +219,13 @@ def canonical_destination(path, allow_missing_parents=True):
             os.close(fd)
             fd = nxt
         return _fd_path(fd)
+    except OSError as error:
+        if os.name == 'nt':
+            if isinstance(error, os.PathAliasError):
+                raise DirectoryError('PATH_ALIAS', 'path does not use native filesystem spelling') from error
+            if isinstance(error, os.ReparsePointError):
+                raise DirectoryError('PROTECTED_PATH', 'reparse-point destinations are not traversed') from error
+        raise
     finally:
         os.close(fd)
 
@@ -216,7 +242,7 @@ def validate_path_spelling(root, rel, *, allow_missing=False):
     actual = canonical_destination(expected, allow_missing_parents=allow_missing)
     if not allow_missing:
         stat_entry(root, rel)
-    if actual != expected:
+    if actual.parts != expected.parts:
         raise DirectoryError('PATH_ALIAS', 'path does not use native filesystem spelling')
 
 
@@ -307,7 +333,7 @@ def read_file(root, rel, limit, *, strict_io=False):
 
 def _artifact_path(path):
     path = _absolute(path)
-    if path == Path('/'):
+    if path == path.parent:
         raise DirectoryError('INVALID_INPUT', 'artifact must be a file')
     return canonical_destination(path)
 
@@ -367,6 +393,10 @@ def write_artifact(path, value, *, replace=False, limit=32 * MiB):
                 raise DirectoryError('INVALID_INPUT', 'artifact must be finite JSON data') from error
             os.fchmod(file_fd, 0o600)
             os.fsync(file_fd)
+            if os.name == 'nt':
+                # Its exclusive write handle blocks a rename or unlink on Windows.
+                closing, file_fd = file_fd, None
+                os.close(closing)
             if _identity(os.stat(temp, dir_fd=fd, follow_symlinks=False)) != owned:
                 raise DirectoryError('SOURCE_CHANGED', 'artifact temporary file was replaced')
             if replace:
@@ -382,7 +412,8 @@ def write_artifact(path, value, *, replace=False, limit=32 * MiB):
                 os.unlink(temp, dir_fd=fd)
             os.fsync(fd)
         finally:
-            os.close(file_fd)
+            if file_fd is not None:
+                os.close(file_fd)
             try:
                 if _identity(os.stat(temp, dir_fd=fd, follow_symlinks=False)) == owned:
                     os.unlink(temp, dir_fd=fd)
@@ -404,7 +435,7 @@ def _path_list(value, *, allow_dot=False):
 def _external_declaration(value):
     path = canonical_destination(value)
     try:
-        info = stat_entry(path.parent, path.name) if path != Path('/') else stat_entry(path, '.')
+        info = stat_entry(path.parent, path.name) if path != path.parent else stat_entry(path, '.')
     except FileNotFoundError:
         return str(path)
     if not stat.S_ISDIR(info.st_mode):
@@ -545,7 +576,13 @@ def _ancestor_identities(root):
         for _ in range(1024):
             current = _identity(os.fstat(fd))
             identities.append(current)
-            parent = os.open('..', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            if os.name == 'nt':
+                native = _fd_path(fd)
+                if native == native.parent:
+                    return identities
+                parent = _open_directory(native.parent)
+            else:
+                parent = os.open('..', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             same = _identity(os.fstat(parent)) == current
             os.close(fd)
             fd = parent
@@ -709,6 +746,16 @@ def _stream_hash(profile, rel, budget, *, root=None, file_limit=None):
 
 
 def _renameat_noreplace(source_fd, source_name, dest_fd, dest_name):
+    if os.name == 'nt':
+        try:
+            os.rename_exclusive(source_fd, source_name, dest_fd, dest_name)
+        except FileExistsError as error:
+            raise DirectoryError('DESTINATION_EXISTS', 'directory destination already exists') from error
+        except OSError as error:
+            if error.errno == errno.EXDEV:
+                raise DirectoryError('CROSS_DEVICE', 'directory move must remain on one filesystem') from error
+            raise
+        return
     # Local macOS SDK sys/stdio.h: renameatx_np(int,const char*,int,const
     # char*,unsigned int), RENAME_EXCL=0x00000004 (Darwin 10.12+).
     if sys.platform != 'darwin':

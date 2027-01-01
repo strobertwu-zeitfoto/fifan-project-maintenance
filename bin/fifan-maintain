@@ -2,11 +2,12 @@
 set -eu
 task_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 case "${FIFAN_MAINTAIN_RUNTIME:-auto}" in
-    auto) maintenance_envs=".venv .venv315 .venv39" ;;
+    auto) maintenance_envs=".venv313 .venv .venv315 .venv39" ;;
+    313) maintenance_envs=".venv313" ;;
     315) maintenance_envs=".venv315" ;;
     39) maintenance_envs=".venv39" ;;
     312) maintenance_envs=".venv" ;;
-    *) echo 'Unknown FIFAN_MAINTAIN_RUNTIME; use auto, 315, 39 or 312.' >&2; exit 2 ;;
+    *) echo 'Unknown FIFAN_MAINTAIN_RUNTIME; use auto, 313, 315, 39 or 312.' >&2; exit 2 ;;
 esac
 for maintenance_env in $maintenance_envs; do
     if [ -e "$task_root/$maintenance_env" ] || [ -L "$task_root/$maintenance_env" ]; then

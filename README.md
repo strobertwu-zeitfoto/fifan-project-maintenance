@@ -8,7 +8,7 @@ AI 少翻文件，把 token 留给开发。
 
 简体中文 · [English](README.en.md) · [官网 www.fifanlabs.com](https://www.fifanlabs.com)
 
-当前源码候选版本为 **1.7.0**。[变更记录](docs/CHANGELOG.md)
+当前源码候选版本为 **1.8.0**，支持 [Windows 原生运行](docs/WINDOWS.md)。下方 1.6.0 下载包不含此适配。[变更记录](docs/CHANGELOG.md)
 
 ## 下载 1.6.0
 
@@ -21,7 +21,7 @@ AI 少翻文件，把 token 留给开发。
 
 **[安装步骤](INSTALL.md)** · [1.6.0 发行说明](https://github.com/strobertwu-zeitfoto/fifan-project-maintenance/releases/tag/v1.6.0) · [查看最新版本](https://github.com/strobertwu-zeitfoto/fifan-project-maintenance/releases/latest)
 
-推荐 macOS + Python 3.12。这是本地命令行工具；Agent 可代为安装和使用。平台验证范围见 [验证说明](docs/VALIDATION.md)。
+推荐使用独立环境，Python 版本与工作流保持一致（3.13.17）。这是本地命令行工具；Agent 可代为安装和使用。平台验证范围见 [验证说明](docs/VALIDATION.md)。
 
 ## 先看看能帮你什么
 
@@ -81,7 +81,7 @@ flowchart TB
 
     U --> A
 
-    subgraph LOCAL["本地自动化层 · 默认 Python 3.12"]
+    subgraph LOCAL["本地自动化层 · 默认 Python 3.13.17"]
         CLI["统一命令入口<br/>fifan-maintain"]
 
         CHECK["机械检查<br/>文档、链接、配置、依赖、素材等"]
@@ -203,11 +203,12 @@ sequenceDiagram
 
 下载完整工具包并解压，或克隆本仓库；完整步骤及独立 Skill 安装见 [INSTALL.md](INSTALL.md)。
 
-推荐Python3.12；进入本仓库目录后：
+推荐 Python 3.13.17；进入本仓库目录后：
 
 ```bash
-python3.12 -m venv .venv
-.venv/bin/python -m pip install .
+python3.13 -m venv .venv313
+.venv313/bin/python -V
+.venv313/bin/python -m pip install .
 ./bin/fifan-maintain --version
 ```
 
@@ -231,7 +232,7 @@ python3.12 -m venv .venv
 
 ### 平台与安全
 
-- 最低兼容Python3.9，推荐并默认3.12；已验证Intel macOS的3.9.6、3.12.14、3.15.2。
+- 最低兼容Python3.9，推荐 3.13.17；已验证Intel macOS的3.9.6、3.12.14、3.15.2。
 - 部分受控操作使用macOS专用接口；1.5.0已在Apple Silicon / Python3.12上完成临时样例回归，范围见[验证记录](docs/VALIDATION.md)。不宣称真实工程、Windows、Linux或自由线程Python通过验收。
 - 默认检查不改目标。修改、归档与删除按明确范围和授权执行；永久删除不可恢复。
 - 目录FD、文件指纹与协作锁保留；其他编辑者仍须暂停，不能保证阻止所有并发外部写入。

@@ -9,19 +9,19 @@ from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
 import copy
-import fcntl
 import hashlib
 import json
-import os
 import selectors
 import subprocess
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import shutil
 import stat
 import uuid
 
 from . import directory_common as dc
+from .file_xattrs import require_no_windows_ads
+from .platform_io import fcntl, os
 
 Error = dc.DirectoryError
 PLAN = 'fifan-cleanup-plan'
@@ -173,6 +173,8 @@ def _hash_file(root, rel, budget):
             before = os.fstat(source)
             if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
                 raise Error('ENTRY_UNSUPPORTED', 'cleanup rejects special files and shared hardlinks')
+            if os.name == 'nt':
+                _check_windows_payload(source, before, directory=False)
             if before.st_size > budget.limits['max_hash_file_bytes'] or before.st_size > budget.limits['max_hash_bytes'] - budget.bytes:
                 raise Error('BUDGET_EXHAUSTED', 'cleanup file exceeds hash allowance')
             digest, size = hashlib.sha256(), 0
@@ -230,8 +232,11 @@ def _scan(profile, root, rel, semantic, budget, allowed=None):
         budget.charge_entry()
         append({'path': suffix, **_stat_fields(before, 'directory')})
         with dc.open_dir(root, path) as fd:
-            if _identity(os.fstat(fd)) != _identity(before):
+            opened = os.fstat(fd)
+            if _identity(opened) != _identity(before):
                 raise Error('SOURCE_CHANGED', 'cleanup directory was replaced')
+            if os.name == 'nt':
+                _check_windows_payload(fd, opened, directory=True)
             with os.scandir(fd) as children:
                 while True:
                     budget.check_time()
@@ -292,7 +297,7 @@ def _observe_payload(profile, record, item_index, root, *, source=False, root_ct
     if missing and missing != {pending}:
         raise Error('SOURCE_CHANGED', 'cleanup entries disappeared without matching intent')
     pending_missing = pending is not None and pending in missing
-    changed_parent = str(Path(original[pending]['path']).parent) if pending_missing and original[pending]['path'] != '.' else None
+    changed_parent = str(PurePosixPath(original[pending]['path']).parent) if pending_missing and original[pending]['path'] != '.' else None
     for index, entry in enumerate(original):
         actual = entries.get(entry['path'])
         if index in removed:
@@ -313,8 +318,14 @@ def _observe_payload(profile, record, item_index, root, *, source=False, root_ct
 
 
 def _sample(profile, root, rel, quarantine, records):
-    executable = shutil.which('lsof')
     required = profile.data.get('require_no_open_handles', True)
+    if os.name == 'nt':
+        # Sharing checks cannot establish a clear recursive handle sample.
+        # Preserve the existing explicit waiver and report its true coverage.
+        if required:
+            raise Error('OPEN_HANDLES_CHECK_UNAVAILABLE', 'recursive Windows open-handle sampling is unavailable')
+        return {'status': 'Unknown', 'guarantee': 'sampling_only'}
+    executable = shutil.which('lsof')
     if executable is None:
         if required:
             raise Error('OPEN_HANDLES_CHECK_UNAVAILABLE', 'lsof is unavailable')
@@ -451,7 +462,7 @@ def _validate_manifest(profile, manifest):
         names[path] = kind
     if manifest['root_kind'] != names['.'] or names['.'] == 'file' and len(names) != 1:
         raise Error('ARTIFACT_INVALID', 'cleanup root kind mismatch')
-    if any(str(Path(path).parent) not in names or names[str(Path(path).parent)] != 'directory' for path in names if path != '.'):
+    if any(str(PurePosixPath(path).parent) not in names or names[str(PurePosixPath(path).parent)] != 'directory' for path in names if path != '.'):
         raise Error('ARTIFACT_INVALID', 'cleanup manifest hierarchy mismatch')
     if (files, len(names) - files, size) != (manifest['file_count'], manifest['directory_count'], manifest['file_bytes']):
         raise Error('ARTIFACT_INVALID', 'cleanup manifest totals mismatch')
@@ -611,11 +622,26 @@ def _op_path(plan):
     return Path(plan['roots']['records']['path']) / ('cleanup-' + plan['operation_id'])
 
 
+def _require_private(fd, info, *, directory, payload=False):
+    code = 'PAYLOAD_PRIVACY_UNPROVEN' if payload else 'OWNERSHIP_CHANGED' if directory else 'JOURNAL_CHANGED'
+    if os.name == 'nt':
+        try:
+            os.require_private(fd, directory=directory)
+        except (OSError, ValueError) as error:
+            raise Error(code, 'cleanup entry ACL does not prove privacy') from error
+    elif stat.S_IMODE(info.st_mode) != (0o700 if directory else 0o600):
+        raise Error(code, 'cleanup entry permissions do not prove privacy')
+
+
 def _private_owner(path):
-    info = dc.stat_entry(path, '.')
-    if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700:
-        raise Error('OWNERSHIP_CHANGED', 'cleanup private directory mode changed')
-    return {'device': info.st_dev, 'inode': info.st_ino, 'mode': 0o700}
+    with dc.open_dir(path) as fd:
+        info = os.fstat(fd)
+        if not stat.S_ISDIR(info.st_mode):
+            raise Error('OWNERSHIP_CHANGED', 'cleanup private directory changed type')
+        _require_private(fd, info, directory=True)
+        # Keep the journal's existing privacy-class field. On Windows this is
+        # backed by the verified ACL of the directory handle, not st_mode.
+        return {'device': info.st_dev, 'inode': info.st_ino, 'mode': 0o700}
 
 
 def _assert_owner(path, expected):
@@ -639,21 +665,35 @@ def _control_path(records, journal):
     if '..' in raw.parts or not raw.is_relative_to(records) or raw.name != 'journal.json' or raw.parent.parent != records or not raw.parent.name.startswith('cleanup-') or not _hex(raw.parent.name[8:], 32):
         raise Error('JOURNAL_INVALID', 'cleanup journal is outside its records slot')
     actual = dc.canonical_destination(raw, allow_missing_parents=False)
-    if actual != raw:
+    if str(actual) != str(raw):
         raise Error('PATH_ALIAS', 'cleanup journal spelling changed')
     return raw
 
 
+def _journal_info(root, rel):
+    with dc.parent_fd(root, rel) as (parent, name):
+        named = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if not stat.S_ISREG(named.st_mode) or named.st_nlink != 1:
+            raise Error('JOURNAL_CHANGED', 'cleanup journal must be private and unshared')
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        try:
+            info = os.fstat(fd)
+            if _stable(info) != _stable(named):
+                raise Error('JOURNAL_CHANGED', 'cleanup journal changed before privacy check')
+            _require_private(fd, info, directory=False)
+            return info
+        finally:
+            os.close(fd)
+
+
 def _read_controlled(profile, path):
-    info = dc.stat_entry(path.parent, path.name)
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600:
-        raise Error('JOURNAL_CHANGED', 'cleanup journal must be private and unshared')
+    info = _journal_info(path.parent, path.name)
     value = dc.load_artifact(path, profile.budgets['max_artifact_bytes'])
     validate_record(profile, value)
     if _identity(info) != (value['record_owner']['device'], value['record_owner']['inode']):
         raise Error('JOURNAL_CHANGED', 'cleanup journal inode was replaced')
     _assert_owner(path.parent, value['record_directory'])
-    after = dc.stat_entry(path.parent, path.name)
+    after = _journal_info(path.parent, path.name)
     if _stable(info) != _stable(after):
         raise Error('JOURNAL_CHANGED', 'cleanup journal changed during load')
     return value, None
@@ -719,8 +759,15 @@ def _save(profile, record, *, initial=False):
                     if written <= 0:
                         raise OSError('short cleanup journal write')
                     view = view[written:]
-            os.fchmod(source, 0o600)
+            if os.name != 'nt':
+                os.fchmod(source, 0o600)
+            _require_private(source, os.fstat(source), directory=False)
             _sync(source)
+            if os.name == 'nt':
+                # Windows publication requires closing the staging writer.
+                # The owning directory stays pinned and the name is rechecked.
+                writer, source = source, None
+                os.close(writer)
             if _identity(os.stat(temp, dir_fd=fd, follow_symlinks=False)) != owned:
                 raise Error('JOURNAL_CHANGED', 'cleanup journal staging was replaced')
             if initial:
@@ -734,7 +781,8 @@ def _save(profile, record, *, initial=False):
             record['record_owner'] = sealed['record_owner']
             record['fingerprint'] = sealed['fingerprint']
         finally:
-            os.close(source)
+            if source is not None:
+                os.close(source)
             try:
                 current = os.stat(temp, dir_fd=fd, follow_symlinks=False)
                 if _identity(current) == owned and stat.S_ISREG(current.st_mode) and current.st_nlink == 1:
@@ -786,26 +834,27 @@ def _new_record(profile, plan, records):
 
 
 def _q_container(plan):
-    return str(Path(plan['items'][0]['quarantine_relative']).parent)
+    return str(PurePosixPath(plan['items'][0]['quarantine_relative']).parent)
 
 
 def _container(profile, record, quarantine, *, create=False):
     rel = _q_container(record['quarantine_plan'])
+    namespace, name = rel.split('/')
     if record['quarantine_container'] is not None:
+        if os.name == 'nt':
+            _private_owner(quarantine / namespace)
         _assert_owner(quarantine / rel, record['quarantine_container'])
     elif create:
-        namespace, name = rel.split('/')
         with dc.open_dir(quarantine) as fd:
             try:
                 os.mkdir(namespace, 0o700, dir_fd=fd)
                 _sync(fd)
             except FileExistsError:
-                st = os.stat(namespace, dir_fd=fd, follow_symlinks=False)
-                if not stat.S_ISDIR(st.st_mode) or stat.S_IMODE(st.st_mode) != 0o700:
-                    raise Error('OWNERSHIP_CHANGED', 'quarantine namespace is not private')
+                _private_owner(quarantine / namespace)
         record['intent'] = {'action': 'prepare_container', 'item_index': 0, 'entry_index': 0, 'expected': None}
         _save(profile, record)
         with dc.open_dir(quarantine, namespace) as fd:
+            _require_private(fd, os.fstat(fd), directory=True)
             try:
                 os.mkdir(name, 0o700, dir_fd=fd)
             except FileExistsError as error:
@@ -818,7 +867,7 @@ def _container(profile, record, quarantine, *, create=False):
         raise Error('OWNERSHIP_CHANGED', 'quarantine container has no ownership receipt')
     else:
         return
-    allowed = {Path(item['quarantine_relative']).name for item in record['quarantine_plan']['items']}
+    allowed = {PurePosixPath(item['quarantine_relative']).name for item in record['quarantine_plan']['items']}
     with dc.open_dir(quarantine, rel) as fd:
         with os.scandir(fd) as children:
             for index, entry in enumerate(children):
@@ -866,6 +915,39 @@ def _metadata_guard(profile, record, item_index, root, *, source=False):
         expected.pop('path')
         if actual != expected:
             raise Error('SOURCE_CHANGED', 'cleanup metadata changed before mutation')
+        if os.name == 'nt':
+            # Same-volume moves preserve payload ACLs. Traverse bypass means a
+            # private destination parent alone cannot protect a known pathname.
+            _guard_windows_payload(root, rel, info)
+
+
+def _check_windows_payload(fd, info, *, directory):
+    _require_private(fd, info, directory=directory, payload=True)
+    try:
+        require_no_windows_ads(fd, directory=directory)
+    except OSError as error:
+        raise Error('PAYLOAD_STREAMS_UNVERIFIED', 'cannot verify Windows cleanup data streams') from error
+    except ValueError as error:
+        raise Error('PAYLOAD_ADS_PRESENT', 'cleanup payload has Windows alternate data streams') from error
+
+
+def _guard_windows_payload(root, rel, expected):
+    def check(fd, directory):
+        opened = os.fstat(fd)
+        if _stable(opened) != _stable(expected):
+            raise Error('SOURCE_CHANGED', 'cleanup payload changed before privacy check')
+        _check_windows_payload(fd, opened, directory=directory)
+
+    if stat.S_ISDIR(expected.st_mode):
+        with dc.open_dir(root, rel) as fd:
+            check(fd, True)
+    else:
+        with dc.parent_fd(root, rel) as (parent, name):
+            fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            try:
+                check(fd, False)
+            finally:
+                os.close(fd)
 
 
 def _ack_move(profile, record, index, entries, target):
@@ -938,7 +1020,7 @@ def apply(profile, plan, quarantine_root, records_dir, *, approve_plan):
     _approve(plan, approve_plan)
     with _locks(profile, quarantine, records, roots):
         path = _record_name(records, plan['operation_id'])
-        if _exists(records, str(path.parent.relative_to(records))):
+        if _exists(records, path.parent.relative_to(records).as_posix()):
             record = _load(profile, path, quarantine, records, roots)
             if record['quarantine_plan']['fingerprint'] != plan['fingerprint']:
                 raise Error('JOURNAL_INVALID', 'cleanup slot belongs to another plan')
@@ -1131,7 +1213,7 @@ def _purge_order(quarantine_plan):
     order = []
     for item_index, item in enumerate(quarantine_plan['items']):
         entries = item['manifest']['entries']
-        indices = sorted(range(len(entries)), key=lambda n: (-len(Path(entries[n]['path']).parts), entries[n]['kind'] == 'directory', entries[n]['path']))
+        indices = sorted(range(len(entries)), key=lambda n: (-len(PurePosixPath(entries[n]['path']).parts), entries[n]['kind'] == 'directory', entries[n]['path']))
         order.extend([[item_index, index] for index in indices])
     return order
 
@@ -1188,9 +1270,15 @@ def _reserve_purge_record(profile, record, plan):
         progress['removed'] = list(range(len(entries)))
         progress['removal_evidence'] = {str(n): 'observed_missing_after_intent' for n in range(len(entries))}
     _sized(template, profile.budgets['max_artifact_bytes'])
-    work = sum(len(item['manifest']['entries']) + sum(len(Path(entry['path']).parts) + 3 for entry in item['manifest']['entries']) for item in record['quarantine_plan']['items'])
+    work = sum(len(item['manifest']['entries']) + sum(len(PurePosixPath(entry['path']).parts) + 3 for entry in item['manifest']['entries']) for item in record['quarantine_plan']['items'])
     if work > profile.budgets['max_entries']:
         raise Error('BUDGET_EXHAUSTED', 'purge budget cannot cover its deterministic metadata work')
+
+
+def _reject_windows_readonly(entries):
+    # Windows st_mode maps FILE_ATTRIBUTE_READONLY to an absent write bit.
+    if os.name == 'nt' and any(entry['kind'] == 'file' and not entry['mode'] & stat.S_IWRITE for entry in entries):
+        raise Error('PURGE_READ_ONLY', 'Windows cleanup payload contains a read-only file')
 
 
 def purge_preview(profile, journal, quarantine_root, records_dir, approval=None):
@@ -1206,6 +1294,7 @@ def purge_preview(profile, journal, quarantine_root, records_dir, approval=None)
             return copy.deepcopy(record['purge_plan'])
         if record['state'] != 'Quarantined' or _verify(profile, record, quarantine)['status'] != 'Passed':
             raise Error('CLEANUP_INCOMPLETE', 'only completed owned quarantine can be purged')
+        _reject_windows_readonly(entry for item in record['quarantine_plan']['items'] for entry in item['manifest']['entries'])
         authorization = _purge_authorization(record, approval)
         report = _qualification(profile, record['quarantine_plan']['request'], _relocations(record, quarantine))
         if report['material_sha256'] != record['quarantine_plan']['material_sha256']:
@@ -1249,7 +1338,7 @@ def _check_delete_ancestors(profile, record, item_index, entry_index, quarantine
     item = record['quarantine_plan']['items'][item_index]
     entry = item['manifest']['entries'][entry_index]
     names = []
-    parent = Path(entry['path']).parent if entry['path'] != '.' else None
+    parent = PurePosixPath(entry['path']).parent if entry['path'] != '.' else None
     while parent is not None:
         names.append(str(parent))
         if str(parent) == '.':
@@ -1287,6 +1376,9 @@ def _delete_entry(profile, record, item_index, entry_index, quarantine, indices,
         expected_meta = {k: v for k, v in entry.items() if k not in {'path', 'sha256'}}
         if _stat_fields(current, entry['kind']) != expected_meta:
             raise Error('SOURCE_CHANGED', 'purge entry changed before its syscall')
+        if os.name == 'nt':
+            _reject_windows_readonly((entry,))
+            _guard_windows_payload(quarantine, target, current)
         # No portable compare-and-unlink exists. External writers must be paused.
         if action == 'unlink':
             os.unlink(name, dir_fd=fd)
@@ -1299,7 +1391,7 @@ def _delete_entry(profile, record, item_index, entry_index, quarantine, indices,
             pass
         else:
             raise Error('SOURCE_CHANGED', 'purge entry was recreated after deletion')
-        parent_name = str(Path(entry['path']).parent) if entry['path'] != '.' else None
+        parent_name = str(PurePosixPath(entry['path']).parent) if entry['path'] != '.' else None
         parent_entries = {}
         if parent_name is not None:
             parent_entries[parent_name] = {'path': parent_name, **_stat_fields(os.fstat(fd), 'directory')}
@@ -1315,6 +1407,7 @@ def _purge_continue(profile, record, quarantine, records):
         if _verify(profile, record, quarantine)['status'] != 'Passed':
             raise Error('SOURCE_CHANGED', 'completed purge no longer verifies')
         return record
+    _reject_windows_readonly(entry for _, entries, _ in locations for entry in entries.values())
     try:
         _before_write(profile)
         if any(location == 'source' for location, _, _ in locations):
@@ -1375,6 +1468,7 @@ def purge(profile, plan, quarantine_root, records_dir, *, approve_plan):
         if record['purge_plan'] is None:
             if record['state'] != 'Quarantined' or record['fingerprint'] != plan['journal_fingerprint'] or record['record_owner'] != plan['journal_identity']:
                 raise Error('JOURNAL_CHANGED', 'purge preview is stale')
+            _reject_windows_readonly(entry for item in record['quarantine_plan']['items'] for entry in item['manifest']['entries'])
             _reserve_purge_record(profile, record, plan)
             # Reject already observable new consumers before committing the
             # irreversible direction. The continuation rechecks after this save.

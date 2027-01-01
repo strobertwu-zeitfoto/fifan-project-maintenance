@@ -22,6 +22,7 @@ body-slim 看完整活动文件的实际字节增减，单独列 current 视图�
 工具 1.5.0 的预算预估/分批续办、动态提示复核包、导航与归档联合预演、文档保留及绑定影响检查见 [1.5 工作入口](references/maintenance-1.5.md)，遇对应问题时按需读取。先列硬阻断及预计收益；没有新增收益时允许 NoChange。已有同候选、同条件的有效回执先复用，缺口或漂移才补核；Unknown 不自动关闭。
 
 - 从用户指定真实工程根开始，确认真实路径、适用祖先/局部规则、项目导航、唯一计划及当前授权；不扫描共同父目录猜工程。准备写入时核对范围内 Git 状态并保护已有修改。
+- Windows 仅用已核实的本机原生入口，先读 [Windows 边界](references/windows.md)。
 - 本机入口为 `<工具安装目录>/bin/fifan-maintain`，要求 Python 3.9+ 与已安装的固定依赖。先核对入口可用；缺失时报告原错误，不自行安装或改用户目录。
 - 关键文档治理先 `check --project <根> --files <准确文件...> --preflight`，核对来源、保护及预算，再用相同范围 `--format summary`，已有完整报告用 `report --input <工程外报告>` 限额摘要；不要先跑无范围的全项目检查。无临时范围时仍保留旧版 `check` 默认用法。仅在全量机械盘点已获授权时用 `inventory`。默认结果写 stdout，项目不变。`--output`、`--state`、`preview --plan` 和 `apply --operations-dir` 必须放工程外；报告/状态虽脱敏仍需保护；恢复记录可能含路径、发现或原文，按工程材料保护，不上传原件。
 - 日常 `check` 默认按命名跳过 `history`、`archive`、`archives`、`evidence`、`ArtCandidates` 目录及含 `_HISTORY_` 或以 `REPORT_` 开头的文件（不区分大小写），仅为扫描选择提示；显式配置 `include` 会覆盖这项默认跳过，`inventory` 仍盘点。只有 `historical_sources:[glob]` 明确声明的历史源断链才降为 Unknown，不能仅凭名称生成或免除当前修复任务。`asset_groups` 仅表示候选/正式等显式标签分布，不代表采用。

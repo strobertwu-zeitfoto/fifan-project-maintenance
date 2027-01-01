@@ -105,20 +105,33 @@ def _protect_runtime_output(profile, args, path):
     """Reserve payload roots and the engine's private record namespace."""
     from .directory_common import canonical_destination, DirectoryError, _key
     archive = profile.data.get('archive', {})
-    roots = [(getattr(args, 'archive_root', None) or archive.get('archive_root'), 'archive'),
-             (getattr(args, 'records_dir', None) or archive.get('records_dir'), 'records')]
-    key = _key(str(path))
-    for value, kind in roots:
-        if not value:
-            continue
-        root = canonical_destination(Path(value).expanduser().absolute())
-        root_key = _key(str(root))
-        if key != root_key and not key.startswith(root_key + '/'):
-            continue
-        relative = key[len(root_key):].lstrip('/')
-        if (kind == 'archive' or not relative or relative.endswith('.directory.json')
-                or any(part.startswith('workflow-') for part in relative.split('/')[:-1])):
-            raise DirectoryError('OUTPUT_INPUT_CONFLICT', 'output overlaps private records or archive payload')
+    key = tuple(map(_key, path.parts))
+    for field in ('archive_root', 'records_dir'):
+        for value in dict.fromkeys((archive.get(field), getattr(args, field, None))):
+            if not value:
+                continue
+            root = canonical_destination(Path(value).expanduser().absolute())
+            root_key = tuple(map(_key, root.parts))
+            if key[:len(root_key)] != root_key:
+                continue
+            relative = key[len(root_key):]
+            if (field == 'archive_root' or not relative or relative[-1].endswith('.directory.json')
+                    or any(part.startswith('workflow-') for part in relative[:-1])):
+                raise DirectoryError('OUTPUT_INPUT_CONFLICT', 'output overlaps private records or archive payload')
+
+
+def _protect_bound_journal(value, outputs, supplied=None):
+    from .directory_common import DirectoryError, _absolute, _key, validate_seal
+
+    validate_seal(value)
+    # The artifact only declares the binding. Do not open an embedded path
+    # during output preflight or accept a matching journal copied elsewhere.
+    journal = _absolute(value.get('journal_path'))
+    key = tuple(map(_key, journal.parts))
+    if any(tuple(map(_key, path.parts)) == key for path in outputs):
+        raise DirectoryError('OUTPUT_INPUT_CONFLICT', 'output overlaps the bound recovery journal')
+    if supplied is not None and str(Path(supplied).expanduser().absolute()) != str(journal):
+        raise DirectoryError('JOURNAL_INVALID', 'journal input must use its recorded path')
 
 
 def run(root, config, args):
@@ -132,10 +145,12 @@ def run(root, config, args):
     outputs = [args.output]
     if action in ('search-preview', 'archive-preview', 'restore-preview'):
         outputs.append(args.plan)
+    output_paths = []
     for name in outputs:
         if name is None:
             continue
         path = canonical_destination(Path(name).expanduser().absolute())
+        output_paths.append(path)
         _protect_runtime_output(profile, args, path)
         if path.is_relative_to(profile.root):
             raise DirectoryError('OUTPUT_INSIDE_PROJECT')
@@ -158,6 +173,11 @@ def run(root, config, args):
         if any(path and _key(str(output)) == _key(str(canonical_destination(Path(path).expanduser().absolute()))) for path in inputs):
             raise DirectoryError('OUTPUT_INPUT_CONFLICT')
     limit = profile.budgets['max_artifact_bytes']
+    journal_input = getattr(args, 'journal', None)
+    journal = None
+    if journal_input is not None:
+        journal = load_artifact(Path(journal_input).expanduser().absolute(), limit=limit)
+        _protect_bound_journal(journal, output_paths, supplied=journal_input)
     if action in ('reference-estimate', 'reference-advance'):
         from .reference_batches import estimate, advance
         from .directory_census import _References, _request_batches
@@ -181,7 +201,7 @@ def run(root, config, args):
         result = workflow(profile, phase=args.phase,
             request=load_artifact(args.request, limit=limit) if args.request else None,
             plan=load_artifact(args.plan, limit=limit) if args.plan else None,
-            journal=load_artifact(args.journal, limit=limit) if args.journal else None,
+            journal=journal,
             archive_root=args.archive_root, records_dir=args.records_dir, resume=args.resume)
         return _output(profile, args, result)
     if action in ('search-preview', 'archive-preview'):
@@ -198,13 +218,15 @@ def run(root, config, args):
     if action in ('apply', 'restore'):
         value = load_artifact(args.plan, limit=limit)
         module = _implementation(value)
+        if action == 'restore':
+            _protect_bound_journal(value, output_paths)
         function = module.apply if action == 'apply' else module.restore
         if value['kind'] == 'directory-archive':
             result = function(profile, value, args.archive_root, args.records_dir)
         else:
             result = function(profile, value, args.records_dir)
         return _output(profile, args, _summary(result))
-    value = load_artifact(args.journal, limit=limit)
+    value = journal
     module = _implementation(value)
     if action == 'locate':
         if value['kind'] != 'directory-archive':

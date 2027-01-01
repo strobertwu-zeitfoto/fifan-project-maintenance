@@ -1,8 +1,9 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
-import os
+from .platform_io import os
 import stat
 import subprocess
 from pathlib import Path, PurePosixPath
@@ -33,11 +34,46 @@ DEFAULT_CONFIG = {
 }
 
 
+@contextlib.contextmanager
+def pinned_project(value):
+    """Retain the root and its ancestors for the entire command, including workers."""
+    if os.name != "nt":
+        yield project_root(value)
+        return
+    from .changes import _open_directory
+    path = Path(value).expanduser().absolute()
+    fd = _open_directory(path)
+    try:
+        yield Path(os.fd_path(fd))
+    finally:
+        os.close(fd)
+
+
 def project_root(value: str | Path) -> Path:
+    if os.name == "nt":
+        with pinned_project(value) as root:
+            return root
     path = Path(value).expanduser().resolve(strict=True)
     if not path.is_dir():
         raise ValueError("project must be a directory")
     return path
+
+
+def require_external(root, path):
+    """Check existing ancestor identities before creating any missing suffix."""
+    path = Path(path).expanduser().absolute()
+    if path.anchor == '//' or '..' in path.parts or path.is_relative_to(root):
+        raise ValueError("path must be canonical and outside project")
+    if os.name == "nt":
+        os.validate_path(path)
+    project = os.stat(root)
+    for part in (*reversed(path.parents), path):
+        try:
+            entry = os.stat(part, follow_symlinks=False)
+        except FileNotFoundError:
+            break
+        if stat.S_ISLNK(entry.st_mode) or os.path.samestat(project, entry):
+            raise ValueError("symlink or project alias in external path")
 
 
 def relative_parts(rel: str) -> tuple[str, ...]:
@@ -46,12 +82,17 @@ def relative_parts(rel: str) -> tuple[str, ...]:
     p = PurePosixPath(rel)
     if p.is_absolute() or any(part in {"", ".", ".."} for part in rel.split("/")) or not p.parts:
         raise ValueError("path must remain inside the project")
+    if os.name == "nt":
+        for part in p.parts:
+            os.validate_component(part.replace("*", "x").replace("?", "x"))
     return p.parts
 
 
 def safe_path(root: Path, rel: str) -> Path:
     """Validate without following symlinks, including missing destination paths."""
     parts = relative_parts(rel)
+    if os.name == "nt":
+        os.validate_path(root.joinpath(*parts))
     if root.is_symlink() or not root.is_dir():
         raise ValueError("project root changed or is a symlink")
     current = root
@@ -75,7 +116,7 @@ def read_bytes(root: Path, rel: str, limit: int, *, probe: bool = True, on_read=
     if nofollow is None or os.open not in os.supports_dir_fd:
         raise OSError("safe descriptor-relative reading is unavailable")
     flags = os.O_RDONLY | os.O_DIRECTORY | nofollow
-    fd = os.open("/", flags)
+    fd = os.open(root.anchor, flags)
     try:
         for part in root.absolute().parts[1:]:
             next_fd = os.open(part, flags, dir_fd=fd)
@@ -226,7 +267,7 @@ def stat_path(root: Path, rel: str):
     """Metadata lookup through directory handles, with the same no-link boundary."""
     parts = relative_parts(rel)
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-    fd = os.open('/', flags)
+    fd = os.open(root.anchor, flags)
     try:
         for part in root.absolute().parts[1:] + parts[:-1]:
             next_fd = os.open(part, flags, dir_fd=fd)

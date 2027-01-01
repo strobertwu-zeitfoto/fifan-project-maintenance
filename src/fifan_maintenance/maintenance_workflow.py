@@ -6,11 +6,11 @@ replace their locks, select blocked subsets, or turn missing inputs into zeros.
 from __future__ import annotations
 
 import copy
-import os
 from pathlib import Path
 import secrets
 
 from . import directory_common as dc
+from .platform_io import os
 
 FORMAT = 'fifan-maintenance-workflow'
 AFTER_KINDS = {'directory-inspect', 'directory-search', 'directory-archive', 'task-check', 'file-plan'}

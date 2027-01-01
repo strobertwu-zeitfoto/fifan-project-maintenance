@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 import copy
-import os
 from pathlib import Path
 import secrets
 
+from .platform_io import os
 from .directory_common import (DirectoryError, digest, external_roots, load_artifact,
                                open_dir, root_lock, safe_root, seal, stat_entry,
                                validate_seal, write_artifact, canonical_destination, roots_overlap)

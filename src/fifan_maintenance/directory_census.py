@@ -9,13 +9,13 @@ from collections import Counter, defaultdict
 import hashlib
 import heapq
 import json
-import os
 import posixpath
 import re
 import stat
 import time
 from urllib.parse import unquote, urlsplit
 
+from .platform_io import os
 from . import directory_common as dc
 
 
@@ -471,20 +471,36 @@ _DYNAMIC = re.compile(
 
 
 
+def _absolute_reference(profile, path):
+    """Map an absolute spelling to a comparison key within the project."""
+    if os.name == 'nt' and re.match(r'^/[A-Za-z]:/', path):
+        path = path[1:]  # Local file URI drive prefix.
+    elif os.name == 'nt' and path.startswith('/') and not path.startswith('//'):
+        path = profile.root.drive + path  # Root-relative on the project drive.
+    absolute = dc._key(posixpath.normpath(path).rstrip('/'))
+    root = dc._key(profile.root.as_posix().rstrip('/'))
+    return absolute[len(root) + 1:] if absolute.startswith(root + '/') else None
+
+
 def _reference_keys(profile, referring, token):
     """Comparison keys only; none of these values are passed to filesystem IO."""
     result = []
     for spelling in (token, token.rstrip(':.;')):
         try:
-            url = urlsplit(spelling.replace('\\', '/'))
+            normalized = spelling.replace('\\', '/')
+            if os.name == 'nt' and re.match(r'^[A-Za-z]:/', normalized):
+                absolute = _absolute_reference(profile, unquote(normalized))
+                if absolute:
+                    result.append(absolute)
+                continue
+            url = urlsplit(normalized)
             if url.scheme not in ('', 'file') or url.netloc not in ('', 'localhost'):
                 continue
             path = unquote(url.path)
             if path.startswith('/'):
-                absolute = dc.path_key(posixpath.normpath(path).lstrip('/'))
-                root = dc.path_key(str(profile.root).lstrip('/'))
-                if _raw_within(absolute, root) and absolute != root:
-                    result.append(absolute[len(root) + 1:])
+                absolute = _absolute_reference(profile, path)
+                if absolute:
+                    result.append(absolute)
             else:
                 for candidate in (path, posixpath.join(posixpath.dirname(referring), path)):
                     try:
@@ -532,7 +548,11 @@ def _scan_text(reader, path, source, text, *, json_strings=True, dynamics=True):
             if url.scheme not in ('', 'file') or url.netloc not in ('', 'localhost'):
                 continue
             decoded = unquote(url.path)
-            if decoded.startswith(str(reader.profile.root) + '/'):
+            if os.name == 'nt' and decoded.startswith('/'):
+                target = _absolute_reference(reader.profile, decoded)
+                if target is None:
+                    continue
+            elif decoded.startswith(str(reader.profile.root) + '/'):
                 target = decoded[len(str(reader.profile.root)) + 1:]
             elif decoded.startswith('/'):
                 continue
@@ -545,6 +565,8 @@ def _scan_text(reader, path, source, text, *, json_strings=True, dynamics=True):
     # Literal paths in scripts/config/code/plain text are consumers too. Exact
     # path component boundaries avoid treating run-10 as a reference to run-1.
     variants = [source, str(reader.profile.root / source), source.replace('/', '\\')]
+    if os.name == 'nt':
+        variants.append((reader.profile.root / source).as_posix())
     literal = re.compile(r'(?<![\w./\\-])(?:' + '|'.join(re.escape(part) for part in variants) + r')(?=$|[/\\\s\"\'`#?<>),;:\]])')
     from .selection import source_lines
     referring_inside = _within(posixpath.dirname(path) or '.', source)
@@ -606,8 +628,12 @@ def _scan_text(reader, path, source, text, *, json_strings=True, dynamics=True):
             # paths remain fixed current consumers, without following the URI.
             for uri_path in re.findall(r'''file://(?:localhost)?(/[^\s"'`<>)]*)''', line):
                 decoded = unquote(uri_path)
-                prefix = str(reader.profile.root) + '/'
-                if decoded.startswith(prefix) and _within(decoded[len(prefix):], source):
+                if os.name == 'nt':
+                    target = _absolute_reference(reader.profile, decoded)
+                else:
+                    prefix = str(reader.profile.root) + '/'
+                    target = decoded[len(prefix):] if decoded.startswith(prefix) else None
+                if target and _within(target, source):
                     record(number, 'file-uri')
             # Resolve explicit ./ and ../ paths using the referring file's folder,
             # including quoted paths containing spaces. Never execute concatenation.

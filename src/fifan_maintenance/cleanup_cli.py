@@ -86,20 +86,26 @@ def _preflight_outputs(profile, args):
     quarantine = safe_root(quarantine) if quarantine else None
     records = getattr(args, 'records_dir', None)
     records = safe_root(records) if records else None
+    declared = profile.data.get('quarantine_root')
+
+    def key(path):
+        return tuple(unicodedata.normalize('NFC', unicodedata.normalize('NFC', part).casefold())
+                     for part in path.parts)
+
+    prefix = key(Path(declared)) if declared else ()
     for value in outputs:
         if value is None:
             continue
-        path = canonical_destination(Path(value).expanduser().absolute())
+        raw = Path(value).expanduser().absolute()
+        # Refuse outputs under declared quarantine before traversing the output
+        # path. A declaration alone does not grant access to open that root.
+        if prefix and key(raw)[:len(prefix)] == prefix:
+            raise DirectoryError('OUTPUT_INSIDE_QUARANTINE')
+        path = canonical_destination(raw)
         if path == profile.root or path.is_relative_to(profile.root):
             raise DirectoryError('OUTPUT_INSIDE_PROJECT')
-        # This comparison only restricts writes; it never opens a declared Q
-        # root or grants access when inspect has no runtime quarantine grant.
-        declared = profile.data.get('quarantine_root')
-        if declared:
-            key = lambda text: unicodedata.normalize('NFC', unicodedata.normalize('NFC', str(text)).casefold()).rstrip('/')
-            prefix, candidate = key(declared), key(path)
-            if candidate == prefix or candidate.startswith(prefix + '/'):
-                raise DirectoryError('OUTPUT_INSIDE_QUARANTINE')
+        if prefix and key(path)[:len(prefix)] == prefix:
+            raise DirectoryError('OUTPUT_INSIDE_QUARANTINE')
         if quarantine is not None and (path == quarantine or path.is_relative_to(quarantine)):
             raise DirectoryError('OUTPUT_INSIDE_QUARANTINE')
         if records is not None and path.is_relative_to(records):

@@ -10,15 +10,15 @@ from __future__ import annotations
 import base64
 import hashlib
 import fnmatch
-import fcntl
 import json
-import os
 import stat
-from contextlib import contextmanager
-from pathlib import Path
+import sys
+from contextlib import ExitStack, contextmanager, nullcontext
+from pathlib import Path, PurePosixPath
 
-from .file_xattrs import copy_xattrs
+from .file_xattrs import _windows_metadata, copy_xattrs, require_no_windows_ads
 from .inventory import excluded, protection_key
+from .platform_io import fcntl, os
 
 VERSION = 1
 MAX_BYTES = 16 * 1024 * 1024
@@ -58,6 +58,11 @@ class _ChangeBudget:
 
 def _root(root):
     root = Path(root).absolute()
+    if sys.platform == "win32":
+        # Check the supplied components before any path resolution can traverse a junction.
+        fd = _open_directory(root)
+        os.close(fd)
+        return root
     for part in (root, *root.parents):
         if part.is_symlink():
             raise ValueError("symlink root/ancestor")
@@ -72,6 +77,9 @@ def _relative(rel, config):
     parts = rel.split("/")
     if any(p in ("", ".", "..") for p in parts) or Path(rel).is_absolute():
         raise ValueError("path escape or noncanonical path")
+    if sys.platform == "win32":
+        for part in parts:
+            os.validate_component(part)
     # Share the scanner's ancestor matching, but exclude remains read-only.
     protected = [".fifan-maintenance.json", *config.get("protected", [])]
     if excluded(rel, {"protected": protected}):
@@ -88,9 +96,10 @@ def _relative(rel, config):
 
 
 def _open_directory(path):
-    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    path = Path(path).absolute()
+    fd = os.open(path.anchor, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        for part in Path(path).absolute().parts[1:]:
+        for part in path.parts[1:]:
             nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = nxt
@@ -104,8 +113,7 @@ def _open_directory(path):
 def _project_lock(root, exclusive=True):
     """Serialize this tool across journals; advisory locks do not lock other editors.
 
-    Directory flock is supported on the target Darwin host. Unsupported locking
-    fails closed: callers must not continue an apply/recovery without this lock.
+    An unavailable platform lock blocks apply and recovery.
     """
     fd = _open_directory(root)
     try:
@@ -147,15 +155,23 @@ def _file_identity(st):
     return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_mode
 
 
+def _entity(st):
+    return st.st_dev, st.st_ino
+
+
 @contextmanager
-def _read_source(root, rel, config):
+def _read_source(root, rel, config, *, parent=None, private=False):
     _relative(rel, config)
-    with _parent(root, rel) as (fd, name):
+    with (nullcontext(parent) if parent is not None else _parent(root, rel)) as (fd, name):
+        if private and sys.platform == "win32":
+            os.require_private(fd, directory=True)
         f = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
         try:
             st = os.fstat(f)
             if not stat.S_ISREG(st.st_mode):
                 raise ValueError("ordinary file required")
+            if private and sys.platform == "win32":
+                os.require_private(f, directory=False)
             limit = min(config.get("max_file_bytes", MAX_BYTES), MAX_BYTES)
             if st.st_size > limit:
                 raise ValueError("file exceeds change limit")
@@ -174,8 +190,8 @@ def _read_source(root, rel, config):
             os.close(f)
 
 
-def _read(root, rel, config):
-    with _read_source(root, rel, config) as (_, _, _, named, data):
+def _read(root, rel, config, *, private=False):
+    with _read_source(root, rel, config, private=private) as (_, _, _, named, data):
         return data, stat.S_IMODE(named.st_mode)
 
 
@@ -211,9 +227,14 @@ def _check_operation_aliases(root, operations):
     Keep exact-path snapshot reads followed by a replace legal. Name comparison
     uses the existing conservative protection equivalence; IO retains raw names.
     """
-    names, entities = {}, {}
+    names, entities, directories = {}, {}, {}
     for op in operations:
         for rel in [op["path"]] + ([op["destination"]] if "destination" in op else []):
+            if sys.platform == "win32":
+                for parent in PurePosixPath(rel).parents:
+                    directory = parent.as_posix()
+                    if directories.setdefault(protection_key(directory), directory) != directory:
+                        raise ValueError("operation paths use different spellings for one parent directory")
             key = protection_key(rel)
             if key in names and names[key] != rel:
                 raise ValueError("operation paths alias the same name")
@@ -308,14 +329,18 @@ def _validate_plan(root, plan, config, current=True):
 def _output(output_dir, root):
     output = Path(output_dir).absolute()
     # Recovery material must be outside the inspected project.
-    if output == root or root in output.parents:
-        raise ValueError("operation directory must be outside project")
-    for item in (output, *output.parents):
-        if item.is_symlink():
-            raise ValueError("symlink output directory")
-    if any(p in (".git", ".venv") for p in output.parts) or ".." in output.parts:
+    from .project import require_external
+    require_external(root, output)
+    if sys.platform == "win32":
+        os.validate_path(output)
+    else:
+        for item in (output, *output.parents):
+            if item.is_symlink():
+                raise ValueError("symlink output directory")
+    parts = (protection_key(p) for p in output.parts) if sys.platform == "win32" else output.parts
+    if any(p in (".git", ".venv", "..") for p in parts):
         raise ValueError("protected/noncanonical operation directory")
-    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
+    fd = os.open(output.anchor, os.O_RDONLY | os.O_DIRECTORY)
     try:
         for part in output.parts[1:]:
             try:
@@ -325,13 +350,17 @@ def _output(output_dir, root):
                 nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = nxt
+        if sys.platform == "win32":
+            os.require_private(fd, directory=True)
     finally:
         os.close(fd)
-    return output.resolve()
+    return output if sys.platform == "win32" else output.resolve()
 
 
 def _atomic(root, rel, data, mode, expected, config):
-    with _read_source(root, rel, config) as (fd, name, source, before, current):
+    _relative(rel, config)
+    with _parent(root, rel) as parent, ExitStack() as source_scope:
+        fd, name, source, before, current = source_scope.enter_context(_read_source(root, rel, config, parent=parent))
         if _hash(current) != expected or stat.S_IMODE(before.st_mode) != mode:
             raise ValueError("concurrent modification")
         # mkstemp cannot be dirfd-relative; use an unpredictable O_EXCL name.
@@ -340,6 +369,9 @@ def _atomic(root, rel, data, mode, expected, config):
         f = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=fd)
         try:
             with os.fdopen(f, "wb") as stream:
+                if sys.platform == "win32":
+                    # Compare the empty candidate's access before writing any payload.
+                    copy_xattrs(source, stream.fileno(), MAX_BYTES)
                 stream.write(data)
                 stream.flush()
                 os.fchmod(stream.fileno(), mode)
@@ -350,6 +382,10 @@ def _atomic(root, rel, data, mode, expected, config):
                 candidate = os.fstat(stream.fileno())
             if _file_identity(candidate) != _file_identity(os.stat(temp, dir_fd=fd, follow_symlinks=False)):
                 raise ValueError("replacement candidate changed before publication")
+            if sys.platform == "win32":
+                # Windows replacement requires the destination's read handle to be closed.
+                # The surrounding parent handle stays pinned across the final identity check.
+                source_scope.close()
             after = os.stat(name, dir_fd=fd, follow_symlinks=False)
             if _file_identity(before) != _file_identity(after):
                 raise ValueError("concurrent modification")
@@ -372,15 +408,25 @@ def _save(path, record):
         raise ValueError("journal exceeds recovery size limit")
     temp = ".journal-" + secrets.token_hex(16)
     with _parent(path.parent, path.name) as (dfd, name):
+        if sys.platform == "win32":
+            os.require_private(dfd, directory=True)
         try:
             st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
             if not stat.S_ISREG(st.st_mode):
                 raise ValueError("journal is not an ordinary file")
+            if sys.platform == "win32":
+                existing = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+                try:
+                    os.require_private(existing, directory=False)
+                finally:
+                    os.close(existing)
         except FileNotFoundError:
             pass
         fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as out:
+                if sys.platform == "win32":
+                    os.require_private(out.fileno(), directory=False)
                 out.write(encoded)
                 out.flush()
                 os.fsync(out.fileno())
@@ -411,16 +457,22 @@ def _mkdirs(root, rel, record, journal):
 
 
 def _move(root, source, dest, expected, config):
+    # Keep the plain hash accepted by the helper for internal callers that do
+    # not use a journal. Production apply and recovery bind the inode as well.
+    expected, owner = expected if isinstance(expected, tuple) else (expected, None)
     with _parent(root, source) as (sfd, sn), _parent(root, dest) as (dfd, dn):
         if _hash(_read(root, source, config)[0]) != expected:
             raise ValueError("concurrent source modification")
+        if owner is not None and _entity(os.stat(sn, dir_fd=sfd, follow_symlinks=False)) != owner:
+            raise ValueError("move source ownership changed")
         os.link(sn, dn, src_dir_fd=sfd, dst_dir_fd=dfd, follow_symlinks=False)
         # A replacement between check and link must not be silently accepted.
         if _hash(_read(root, dest, config)[0]) != expected or _hash(_read(root, source, config)[0]) != expected:
             raise ValueError("concurrent move modification")
         source_now = os.stat(sn, dir_fd=sfd, follow_symlinks=False)
         dest_now = os.stat(dn, dir_fd=dfd, follow_symlinks=False)
-        if not stat.S_ISREG(source_now.st_mode) or (source_now.st_dev, source_now.st_ino) != (dest_now.st_dev, dest_now.st_ino):
+        if (not stat.S_ISREG(source_now.st_mode) or not os.path.samestat(source_now, dest_now)
+                or (owner is not None and _entity(source_now) != owner)):
             raise ValueError("source name changed before unlink")
         # Advisory locking excludes our own overlapping operations. An external
         # writer can still race between this identity check and unlink.
@@ -433,22 +485,34 @@ def _apply(root: Path, plan: dict, config: dict, output_dir: Path) -> dict:
     root = _root(root)
     _validate_plan(root, plan, config)
     _check_operation_aliases(root, plan["operations"])
-    backups = []
+    backups, moves = [], []
     budget = _ChangeBudget()
     budget.json(plan)
-    for op in plan["operations"]:
-        data, mode = _read(root, op["path"], config)
+    for index, op in enumerate(plan["operations"]):
+        if _kind(op) == "move":
+            with _read_source(root, op["path"], config) as (_, _, _, info, data):
+                mode = stat.S_IMODE(info.st_mode)
+                device, inode = _entity(info)
+                if inode <= 0:
+                    raise ValueError("stable move ownership is unavailable")
+                moves.append({"index": index, "device": device, "inode": inode})
+        else:
+            data, mode = _read(root, op["path"], config)
         if _hash(data) != op["before_sha256"] or mode != op["mode"]:
             raise ValueError("concurrent change during preflight")
+        if sys.platform == "win32" and not mode & stat.S_IWUSR:
+            raise ValueError("Windows file changes require a writable source")
         budget.backup(data)
         backups.append(base64.b64encode(data).decode("ascii"))
     # Recovery is bounded too: reserve space for receipts and created directories.
-    if len(json.dumps({"plan": plan, "backups": backups}).encode("utf-8")) > _journal_budget():
+    if len(json.dumps({"plan": plan, "backups": backups, "move_owners": moves}).encode("utf-8")) > _journal_budget():
         raise ValueError("batch exceeds journal size limit")
     output = _output(output_dir, root)
     journal = output / (plan["operation_id"] + ".json")
     # Exclusive reservation prevents two identical applies from sharing a journal.
     with _parent(output, journal.name) as (dfd, name):
+        if sys.platform == "win32":
+            os.require_private(dfd, directory=True)
         try:
             reserved = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd)
         except FileExistsError as exc:
@@ -456,6 +520,8 @@ def _apply(root: Path, plan: dict, config: dict, output_dir: Path) -> dict:
         os.close(reserved)
     record = {"version": plan["version"], "plan": plan, "backups": backups, "completed": [], "intent": None,
               "created_dirs": [], "restored": [], "status": "applying", "journal_path": str(journal), "error": None}
+    if moves:
+        record["move_owners"] = moves
     if plan["version"] == 2:
         record["created_files"] = []
     _save(journal, record)
@@ -474,9 +540,22 @@ def _apply(root: Path, plan: dict, config: dict, output_dir: Path) -> dict:
                 _atomic(root, op["path"], after, mode, op["before_sha256"], config)
             else:
                 _mkdirs(root, op["destination"], record, journal)
-                _move(root, op["path"], op["destination"], op["before_sha256"], config)
+                _move(root, op["path"], op["destination"], (op["before_sha256"], _move_owner(record, index)), config)
             target = op.get("destination", op["path"])
-            written, written_mode = _read(root, target, config)
+            if sys.platform == "win32" and _kind(op) == "snapshot":
+                with _read_source(root, target, config) as (_, _, file, info, written):
+                    owner = _owner(record, index)
+                    if (info.st_dev, info.st_ino) != (owner["device"], owner["inode"]):
+                        raise ValueError("snapshot changed after publication")
+                    os.require_private(file, directory=False)
+                    written_mode = stat.S_IMODE(info.st_mode)
+            elif _kind(op) == "move":
+                with _read_source(root, target, config) as (_, _, _, info, written):
+                    if _entity(info) != _move_owner(record, index):
+                        raise ValueError("move destination ownership changed")
+                    written_mode = stat.S_IMODE(info.st_mode)
+            else:
+                written, written_mode = _read(root, target, config)
             if (_hash(written), written_mode) != (op["after_sha256"], op["mode"]):
                 raise ValueError("post-write verification failed")
             record["completed"].append(index)
@@ -499,6 +578,8 @@ def _validate_record(root, record, config):
     fields = {"version", "plan", "backups", "completed", "intent", "created_dirs", "status", "journal_path", "error", "record_sha256", "restored"}
     if isinstance(record, dict) and record.get("version") == 2:
         fields.add("created_files")
+    if isinstance(record, dict) and "move_owners" in record:
+        fields.add("move_owners")
     if not isinstance(record, dict) or set(record) != fields or record["version"] not in (1, 2):
         raise ValueError("unknown journal format")
     if record["record_sha256"] != _digest({k: v for k, v in record.items() if k != "record_sha256"}):
@@ -510,6 +591,15 @@ def _validate_record(root, record, config):
         raise ValueError("invalid journal operations")
     if record["version"] != plan["version"]:
         raise ValueError("journal/plan version mismatch")
+    if "move_owners" in record:
+        owners = record["move_owners"]
+        indices = [i for i, op in enumerate(ops) if _kind(op) == "move"]
+        if (not indices or not isinstance(owners, list) or len(owners) != len(indices)
+                or any(not isinstance(owner, dict) or set(owner) != {"index", "device", "inode"}
+                       or any(type(owner[key]) is not int for key in owner)
+                       or owner["index"] != index or owner["device"] < 0 or owner["inode"] <= 0
+                       for owner, index in zip(owners, indices))):
+            raise ValueError("invalid recorded move ownership")
     if record["version"] == 2:
         backups = _validate_record_v2(root, record, config)
         expected_dirs = set()
@@ -577,26 +667,34 @@ def _validate_record(root, record, config):
     path = Path(record["journal_path"])
     if not path.is_absolute() or path.name != plan["operation_id"] + ".json":
         raise ValueError("invalid journal path")
-    if path.parent == root or root in path.parent.parents or any(p in (".git", ".venv", "..") for p in path.parts):
+    parts = (protection_key(p) for p in path.parts) if sys.platform == "win32" else path.parts
+    if path.parent == root or root in path.parent.parents or any(p in (".git", ".venv", "..") for p in parts):
         raise ValueError("journal is inside project/protected directory")
+    from .project import require_external
+    require_external(root, path)
     return backups
 
 
-def _state(root, op, config, owner=None):
-    def fingerprint(rel):
+def _state(root, op, config, owner=None, move_owner=None):
+    entities = {}
+
+    def fingerprint(rel, *, snapshot=False):
         if _missing(root, rel):
             return None
-        data, mode = _read(root, rel, config)
-        return _hash(data), mode
+        with _read_source(root, rel, config) as (_, _, file, info, data):
+            if snapshot:
+                _check_snapshot_metadata(file)
+            entities[rel] = _entity(info)
+            return _hash(data), stat.S_IMODE(info.st_mode)
+
     if _kind(op) == "snapshot":
-        dest = fingerprint(op["destination"])
+        target = op["destination"]
+        dest = fingerprint(target, snapshot=True)
         if dest is None:
             return "before"
-        if dest == (op["after_sha256"], op["mode"]) and owner is not None:
-            with _parent(root, op["destination"]) as (fd, name):
-                st = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                if (st.st_dev, st.st_ino) == (owner["device"], owner["inode"]):
-                    return "after"
+        if (dest == (op["after_sha256"], op["mode"]) and owner is not None
+                and entities[target] == (owner["device"], owner["inode"])):
+            return "after"
         raise ValueError("snapshot has subsequent or unknown modifications")
     source = fingerprint(op["path"])
     before = op["before_sha256"], op["mode"]
@@ -610,16 +708,18 @@ def _state(root, op, config, owner=None):
     else:
         dest = fingerprint(op["destination"])
         if source == before and dest is None:
-            return "before"
-        if source is None and dest == before:
+            if move_owner is None or entities[op["path"]] == move_owner:
+                return "before"
+            raise ValueError("move source ownership changed")
+        if dest == before and move_owner is None:
+            raise ValueError("legacy move has no recorded ownership")
+        if source is None and dest == before and entities[op["destination"]] == move_owner:
             return "after"
-        if source == before and dest == before:
-            # The only legitimate interrupted duplicate is our hard link.
-            with _parent(root, op["path"]) as (sfd, sn), _parent(root, op["destination"]) as (dfd, dn):
-                a = os.stat(sn, dir_fd=sfd, follow_symlinks=False)
-                b = os.stat(dn, dir_fd=dfd, follow_symlinks=False)
-                if (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino):
-                    return "linked"
+        if (source == before and dest == before
+                and entities[op["path"]] == entities[op["destination"]] == move_owner):
+            return "linked"
+        if dest == before:
+            raise ValueError("move destination ownership changed")
     raise ValueError("file has subsequent or unknown modifications")
 
 
@@ -650,6 +750,19 @@ def _verify(root: Path, record: dict, config: dict) -> dict:
 def _entry_stat(root, rel):
     with _parent(root, rel) as (fd, name):
         return os.stat(name, dir_fd=fd, follow_symlinks=False)
+
+
+@contextmanager
+def _owned_directory(fd, name, owner):
+    directory = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+    try:
+        if _entity(os.fstat(directory)) != owner:
+            raise ValueError("created directory ownership changed")
+        if sys.platform == "win32":
+            require_no_windows_ads(directory, directory=True)
+        yield directory
+    finally:
+        os.close(directory)
 
 
 def _legacy_move_blocked(root, record, dest):
@@ -690,27 +803,49 @@ def _recovery_state(root, record, index, config):
         if (_hash(data), mode) != (op["before_sha256"], op["mode"]):
             raise ValueError("blocked move source changed")
         return "before"
-    return _state(root, op, config, _owner(record, index))
+    return _state(root, op, config, _owner(record, index), _move_owner(record, index))
+
+
+def _load_journal(root, record_path, config):
+    from .project import require_external, strict_json
+
+    path = Path(record_path).absolute()
+    require_external(root, path)
+    if sys.platform == "win32":
+        os.validate_path(path)
+    else:
+        for p in (path, *path.parents):
+            if p.is_symlink():
+                raise ValueError("symlink journal")
+    raw, _ = _read(_root(path.parent), path.name, {"max_file_bytes": MAX_BYTES}, private=True)
+    record = strict_json(raw)
+    backups = _validate_record(root, record, config)
+    if str(path) != record["journal_path"]:
+        raise ValueError("journal location changed")
+    return path, record, backups
+
+
+def load_journal(root: Path, record_path: Path, config: dict) -> dict:
+    """Read and validate the journal from its original external path."""
+    return _load_journal(_root(root), record_path, config)[1]
 
 
 def _recover(root: Path, record_path: Path, config: dict) -> dict:
     root = _root(root)
-    path = Path(record_path).absolute()
-    for p in (path, *path.parents):
-        if p.is_symlink():
-            raise ValueError("symlink journal")
-    raw, _ = _read(_root(path.parent), path.name, {"max_file_bytes": MAX_BYTES})
-    record = json.loads(raw)
-    backups = _validate_record(root, record, config)
-    if str(path) != record["journal_path"]:
-        raise ValueError("journal location changed")
+    path, record, backups = _load_journal(root, record_path, config)
     eligible = record["completed"] + ([] if record["intent"] is None else [record["intent"]])
     # A replacement parent may contain a different file with identical bytes and mode.
     for directory in record["created_dirs"]:
-        if not _missing(root, directory["path"]):
-            info = _entry_stat(root, directory["path"])
-            if not stat.S_ISDIR(info.st_mode) or (info.st_dev, info.st_ino) != (directory["device"], directory["inode"]):
+        if _missing(root, directory["path"]):
+            continue
+        with _parent(root, directory["path"]) as (fd, name):
+            info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            owner = directory["device"], directory["inode"]
+            if not stat.S_ISDIR(info.st_mode) or _entity(info) != owner:
                 raise ValueError("created directory ownership changed")
+            if sys.platform == "win32":
+                with _owned_directory(fd, name, owner):
+                    pass
     # Inspect every path before restoring any, including operations never started.
     for index, op in enumerate(record["plan"]["operations"]):
         state = _recovery_state(root, record, index, config)
@@ -734,9 +869,13 @@ def _recover(root: Path, record_path: Path, config: dict) -> dict:
             elif _kind(op) == "replace":
                 _atomic(root, op["path"], backups[index], op["mode"], op["after_sha256"], config)
             else:
-                _move(root, op["destination"], op["path"], op["after_sha256"], config)
+                _move(root, op["destination"], op["path"], (op["after_sha256"], _move_owner(record, index)), config)
         elif state == "linked":
-            with _parent(root, op["destination"]) as (fd, name):
+            with _parent(root, op["path"]) as (sfd, source), _parent(root, op["destination"]) as (fd, name):
+                owner = _move_owner(record, index)
+                if (_entity(os.stat(source, dir_fd=sfd, follow_symlinks=False)) != owner
+                        or _entity(os.stat(name, dir_fd=fd, follow_symlinks=False)) != owner):
+                    raise ValueError("move destination ownership changed")
                 os.unlink(name, dir_fd=fd)
                 os.fsync(fd)
         if _recovery_state(root, record, index, config) not in ("before", "both"):
@@ -751,11 +890,18 @@ def _recover(root: Path, record_path: Path, config: dict) -> dict:
         with _parent(root, directory["path"]) as (fd, name):
             try:
                 existing = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                if (existing.st_dev, existing.st_ino) != (directory["device"], directory["inode"]) or not stat.S_ISDIR(existing.st_mode):
-                    continue
+            except OSError:
+                continue
+            owner = directory["device"], directory["inode"]
+            if _entity(existing) != owner or not stat.S_ISDIR(existing.st_mode):
+                continue
+            if sys.platform == "win32":
+                with _owned_directory(fd, name, owner):
+                    pass
+                if _entity(os.stat(name, dir_fd=fd, follow_symlinks=False)) != owner:
+                    raise ValueError("created directory ownership changed")
+            try:
                 os.rmdir(name, dir_fd=fd)
-            except FileNotFoundError:
-                pass
             except OSError:
                 # Never remove other work placed in a created directory.
                 pass
@@ -1111,8 +1257,9 @@ def _validate_record_v2(root, record, config):
         op = plan["operations"][index]
         if _kind(op) != "snapshot" or owner["path"] != op["destination"]:
             raise ValueError("invalid snapshot ownership path")
-        temp = _relative(owner["temp"], config)
-        if Path(temp).parent != Path(owner["path"]).parent or not Path(temp).name.startswith(".fifan-snapshot-") or len(Path(temp).name) != len(".fifan-snapshot-") + 32 or any(c not in "0123456789abcdef" for c in Path(temp).name[-32:]):
+        temp = PurePosixPath(_relative(owner["temp"], config))
+        if (temp.parent != PurePosixPath(owner["path"]).parent or not temp.name.startswith(".fifan-snapshot-")
+                or len(temp.name) != len(".fifan-snapshot-") + 32 or any(c not in "0123456789abcdef" for c in temp.name[-32:])):
             raise ValueError("invalid snapshot temporary path")
         if any(type(owner[k]) is not int or owner[k] < 0 for k in ("device", "inode")):
             raise ValueError("invalid snapshot inode")
@@ -1123,29 +1270,76 @@ def _owner(record, index):
     return next((o for o in record.get("created_files", []) if o["index"] == index), None)
 
 
+def _move_owner(record, index):
+    return next(((owner["device"], owner["inode"]) for owner in record.get("move_owners", [])
+                 if owner["index"] == index), None)
+
+
+def _check_snapshot_metadata(file):
+    if sys.platform == "win32":
+        os.require_private(file, directory=False)
+        _windows_metadata(file)
+
+
+def _inspect_snapshot_entry(fd, name, owner):
+    file = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    try:
+        info = os.fstat(file)
+        if _entity(info) != (owner["device"], owner["inode"]):
+            raise ValueError("snapshot ownership changed")
+        _check_snapshot_metadata(file)
+    finally:
+        os.close(file)
+
+
 def _snapshot(root, op, data, mode, config, record, journal, index):
     import secrets
     dest = op["destination"]
+    windows = sys.platform == "win32"
     with _parent(root, dest) as (fd, name):
         temp = ".fifan-snapshot-" + secrets.token_hex(16)
-        f = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode, dir_fd=fd)
+        f = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600 if windows else mode, dir_fd=fd)
+        temporary_owner = None
         try:
             with os.fdopen(f, "wb") as out:
+                if windows:
+                    opened = os.fstat(out.fileno())
+                    temporary_owner = opened.st_dev, opened.st_ino
+                    os.require_private(out.fileno(), directory=False)
                 out.write(data)
                 out.flush()
                 os.fchmod(out.fileno(), mode)
                 os.fsync(out.fileno())
                 st = os.fstat(out.fileno())
-            owner = {"index": index, "path": dest, "temp": str(Path(dest).parent / temp), "device": st.st_dev, "inode": st.st_ino}
+            relative_temp = (PurePosixPath(dest).parent / temp).as_posix()
+            owner = {"index": index, "path": dest, "temp": relative_temp, "device": st.st_dev, "inode": st.st_ino}
             record["created_files"].append(owner)
             _save(journal, record)
             current, current_mode = _read(root, op["path"], config)
             if (_hash(current), current_mode) != (op["expected_sha256"], mode):
                 raise ValueError("snapshot source changed before publication")
-            os.link(temp, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+            if windows:
+                candidate = os.open(temp, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                try:
+                    _check_snapshot_metadata(candidate)
+                    if _file_identity(os.fstat(candidate)) != _file_identity(st):
+                        raise ValueError("snapshot candidate changed before publication")
+                    # No delete sharing: hold the verified source through publication.
+                    os.link(temp, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
+                    if not os.path.samestat(st, os.stat(name, dir_fd=fd, follow_symlinks=False)):
+                        raise ValueError("snapshot published under a different identity")
+                    _check_snapshot_metadata(candidate)
+                finally:
+                    os.close(candidate)
+            else:
+                os.link(temp, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
             os.fsync(fd)
         finally:
             try:
+                if windows:
+                    named = os.stat(temp, dir_fd=fd, follow_symlinks=False)
+                    if (named.st_dev, named.st_ino) != temporary_owner:
+                        raise ValueError("snapshot temporary ownership changed")
                 os.unlink(temp, dir_fd=fd)
                 os.fsync(fd)
             except FileNotFoundError:
@@ -1164,6 +1358,10 @@ def _unlink_owned(root, rel, owner, missing_ok=False):
             raise
         if owner is None or not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != (owner["device"], owner["inode"]):
             raise ValueError("created file ownership changed")
+        if sys.platform == "win32":
+            _inspect_snapshot_entry(fd, name, owner)
+            if _file_identity(st) != _file_identity(os.stat(name, dir_fd=fd, follow_symlinks=False)):
+                raise ValueError("snapshot changed before deletion")
         os.unlink(name, dir_fd=fd)
         os.fsync(fd)
 
@@ -1188,9 +1386,9 @@ def _check_guard_files(root, plan, config, after):
 def _check_owned_temp(root, owner, op, config):
     if _missing(root, owner["temp"]):
         return
-    data, mode = _read(root, owner["temp"], config)
-    with _parent(root, owner["temp"]) as (fd, name):
-        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+    with _read_source(root, owner["temp"], config) as (_, _, file, st, data):
+        _check_snapshot_metadata(file)
+        mode = stat.S_IMODE(st.st_mode)
         if (_hash(data), mode, st.st_dev, st.st_ino) != (op["after_sha256"], op["mode"], owner["device"], owner["inode"]):
             raise ValueError("snapshot temporary file subsequently changed")
 

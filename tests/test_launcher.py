@@ -17,7 +17,7 @@ def launcher(tmp_path):
 
 
 def python_stub(root, version, status=0):
-    names = {'315': '.venv315', '39': '.venv39', '312': '.venv'}
+    names = {'313': '.venv313', '315': '.venv315', '39': '.venv39', '312': '.venv'}
     executable = root / names[version] / 'bin/python'
     executable.parent.mkdir(parents=True)
     executable.write_text("#!/bin/sh\nprintf '%s\\n' '" + version + "'\nprintf '%s\\n' \"$@\"\nexit " + str(status) + '\n')
@@ -34,6 +34,8 @@ def launch(target, runtime=None):
 
 
 @pytest.mark.parametrize('available,runtime,expected', [
+    (['313', '312'], None, '313'),
+    (['313', '312'], '313', '313'),
     (['315', '39', '312'], None, '312'),
     (['315', '39'], None, '315'),
     (['39'], None, '39'),
@@ -52,7 +54,7 @@ def test_launcher_selects_expected_runtime_and_preserves_arguments(launcher, ava
                                          'check', '--project', '目标 目录', '--files', '带 空格.md']
 
 
-@pytest.mark.parametrize('selected,available', [('315', '39'), ('312', '315'), ('39', '312')])
+@pytest.mark.parametrize('selected,available', [('313', '312'), ('315', '39'), ('312', '315'), ('39', '312')])
 def test_explicit_missing_runtime_cannot_silently_fall_back(launcher, selected, available):
     root, target = launcher
     python_stub(root, available)

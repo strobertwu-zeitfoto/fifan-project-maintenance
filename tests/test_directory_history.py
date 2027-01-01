@@ -75,10 +75,10 @@ def test_real_search_archive_and_report_history_is_metadata_only(materials, tmp_
     os.rename(arc, moved_arc)
     original_read = changes._read
     read_paths = []
-    def records_only(root, rel, config):
+    def records_only(root, rel, config, *, private=False):
         assert Path(root) == rec, 'history attempted a project/payload body read'
         read_paths.append(rel)
-        return original_read(root, rel, config)
+        return original_read(root, rel, config, private=private)
     monkeypatch.setattr(changes, '_read', records_only)
     def forbidden(*args, **kwargs):
         pytest.fail('history must not verify or open an undeclared archive root')

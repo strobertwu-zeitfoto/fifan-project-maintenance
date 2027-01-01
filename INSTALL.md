@@ -1,5 +1,13 @@
 # 下载安装 / Installation
 
+## 1.8.0 与工作流对齐
+
+在新目录用工作流登记的 Python 3.13.17 解释器建立独立环境，保留原安装和日志。macOS 使用 [源码安装步骤](docs/USAGE.md#安装与入口)，优先选择 `.venv313`。安装前后都用 `-V` 验证解释器。下方 1.6.0 下载包沿用旧版安装步骤。
+
+## Windows 原生安装
+
+1.8.0 源码及匹配 wheel 使用 [Windows 安装与验证](docs/WINDOWS.md)。下面的下载说明适用于已发布的 1.6.0。
+
 ## 选择下载项
 
 安装后运行 `bin/fifan-maintain --version` 核对版本。

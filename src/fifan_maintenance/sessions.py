@@ -5,12 +5,13 @@ Only summaries and fingerprints leave this module; recorded bodies stay private.
 """
 from __future__ import annotations
 
-import os
 import stat
-from pathlib import Path
+import sys
+from pathlib import Path, PurePosixPath
 
 from . import changes as c
 from .inventory import excluded
+from .platform_io import os
 from .project import relative_parts, strict_json
 
 MAX_RECORDS = 1000
@@ -19,17 +20,22 @@ MAX_TOTAL = 64 * 1024 * 1024
 
 def _external(root, path):
     path = Path(path).absolute()
-    if '..' in path.parts or path == root or root in path.parents:
+    if '..' in path.parts:
         raise ValueError('session material must be canonical and outside project')
-    for item in (path, *path.parents):
-        if item.is_symlink():
-            raise ValueError('symlink session material')
+    from .project import require_external
+    require_external(root, path)
+    if sys.platform == 'win32':
+        os.validate_path(path)
+    else:
+        for item in (path, *path.parents):
+            if item.is_symlink():
+                raise ValueError('symlink session material')
     return path
 
 
-def _load(root, path, budget):
+def _load(root, path, budget, *, private=False):
     path = _external(root, path)
-    raw, _ = c._read(path.parent, path.name, {'max_file_bytes': c.MAX_BYTES})
+    raw, _ = c._read(path.parent, path.name, {'max_file_bytes': c.MAX_BYTES}, private=private)
     budget[0] += len(raw)
     budget[1] += 1
     if budget[0] > budget[2] or budget[1] > budget[3]:
@@ -43,14 +49,14 @@ def _load(root, path, budget):
     return data, c._hash(raw), path
 
 
-def _reference(root, ref, budget):
+def _reference(root, ref, budget, *, private=False):
     if isinstance(ref, str):
         ref = {'path': ref}
     if not isinstance(ref, dict) or set(ref) - {'path', 'sha256'} or 'path' not in ref:
         raise ValueError('invalid session reference')
     if not isinstance(ref['path'], str) or not Path(ref['path']).is_absolute():
         raise ValueError('session references require absolute paths')
-    data, sha, path = _load(root, ref['path'], budget)
+    data, sha, path = _load(root, ref['path'], budget, private=private)
     if 'sha256' in ref and ref['sha256'] != sha:
         raise ValueError('session reference fingerprint mismatch')
     return data, {'path': str(path), 'sha256': sha}
@@ -59,7 +65,7 @@ def _reference(root, ref, budget):
 def _session(root, config, session_path):
     root = c._root(root)
     budget = [0, 0, MAX_TOTAL, MAX_RECORDS + 1]
-    manifest, sha, path = _load(root, session_path, budget)
+    manifest, sha, path = _load(root, session_path, budget, private=True)
     if (set(manifest) - {'schema_version', 'root', 'journals', 'reports', 'profiles'}
             or manifest.get('schema_version') != 1 or manifest.get('root') != str(root)):
         raise ValueError('session scope/schema mismatch')
@@ -68,7 +74,7 @@ def _session(root, config, session_path):
         raise ValueError('session requires an explicit ordered journal list')
     records, refs, seen = [], [], set()
     for entry in journals:
-        record, ref = _reference(root, entry, budget)
+        record, ref = _reference(root, entry, budget, private=True)
         c._reject_cleanup_material(record)
         if _is_directory_material(record):
             from .diagnostics import DiagnosticError
@@ -167,6 +173,7 @@ class _View:
     """Read only fingerprints, then simulate reverse transitions in memory."""
     def __init__(self, root, config):
         self.root, self.config, self.values, self.identities = root, config, {}, {}
+        self.live_paths = {}
         self.restored_children = {}
 
     def set_file(self, rel, value):
@@ -189,18 +196,14 @@ class _View:
                 raise ValueError('session created directory ownership changed')
             # Inspect children only where releasing the directory could affect
             # a file or a move's required parent later in reverse simulation.
-            if rel in namespace_paths or any(str(p) in namespace_paths for p in Path(rel).parents):
-                fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd)
-                try:
-                    st = os.fstat(fd)
-                    if (st.st_dev, st.st_ino) != owner:
-                        raise ValueError('session created directory ownership changed')
-                    with os.scandir(fd) as entries:
-                        if not self.restored_children.get(rel) and all(
-                                self.values.get(rel + '/' + entry.name, True) is None for entry in entries):
-                            self.set_file(rel, None)
-                finally:
-                    os.close(fd)
+            scan = rel in namespace_paths or any(str(p) in namespace_paths for p in PurePosixPath(rel).parents)
+            if scan or sys.platform == 'win32':
+                with c._owned_directory(parent_fd, name, owner) as fd:
+                    if scan:
+                        with os.scandir(fd) as entries:
+                            if not self.restored_children.get(rel) and all(
+                                    self.values.get(rel + '/' + entry.name, True) is None for entry in entries):
+                                self.set_file(rel, None)
         return True
 
     def get(self, rel):
@@ -209,14 +212,13 @@ class _View:
             if c._missing(self.root, rel):
                 self.values[rel] = None
             else:
-                data, mode = c._read(self.root, rel, self.config)
-                self.values[rel] = c._hash(data), mode
-                with c._parent(self.root, rel) as (fd, name):
-                    st = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                    self.identities[rel] = st.st_dev, st.st_ino
+                with c._read_source(self.root, rel, self.config) as (_, _, _, st, data):
+                    self.values[rel] = c._hash(data), stat.S_IMODE(st.st_mode)
+                    self.identities[rel] = c._entity(st)
+                    self.live_paths[rel] = rel
         return self.values[rel]
 
-    def state(self, op, owner):
+    def state(self, op, owner, move_owner):
         kind = c._kind(op)
         before = op['before_sha256'], op['mode']
         if kind == 'snapshot':
@@ -225,6 +227,9 @@ class _View:
                 return 'before'
             if (dest == (op['after_sha256'], op['mode']) and owner is not None
                     and self.identities.get(op['destination']) == (owner['device'], owner['inode'])):
+                if sys.platform == 'win32':
+                    with c._parent(self.root, self.live_paths[op['destination']]) as (fd, name):
+                        c._inspect_snapshot_entry(fd, name, owner)
                 return 'after'
         elif kind == 'replace':
             source = self.get(op['path'])
@@ -236,40 +241,73 @@ class _View:
                 return 'after'
         else:
             source, dest = self.get(op['path']), self.get(op['destination'])
+            source_identity = self.identities.get(op['path'])
+            dest_identity = self.identities.get(op['destination'])
             if source == before and dest is None:
-                return 'before'
-            if source is None and dest == before:
+                if move_owner is None or source_identity == move_owner:
+                    return 'before'
+            if dest == before and move_owner is None:
+                raise ValueError('legacy move has no recorded ownership')
+            if source is None and dest == before and dest_identity == move_owner:
                 return 'after'
-            if source == before and dest == before and self.identities.get(op['path']) == self.identities.get(op['destination']):
+            if source == before and dest == before and source_identity == dest_identity == move_owner:
                 return 'linked'
         raise ValueError('session current state drift or ownership changed')
 
 
 def _simulate(root, records, config, *, terminal=False):
     view, steps, baseline = _View(root, config), [], {}
-    for record in records:
+    first_reverted_write = {}
+    for number, record in enumerate(records):
         for rel, value in _effects(record)[0].items():
             baseline.setdefault(rel, value)
+        for index in record['restored']:
+            op = record['plan']['operations'][index]
+            kind = c._kind(op)
+            if kind == 'move' or kind == 'replace' and op['before_sha256'] != op['after_sha256']:
+                first_reverted_write.setdefault(op['path'], number)
+            if kind in {'move', 'snapshot'}:
+                first_reverted_write.setdefault(op['destination'], number)
     namespace_paths = set(baseline)
     for record in records:
         for op in record['plan']['operations']:
             if c._kind(op) == 'move':
-                namespace_paths.update(str(p) for p in Path(op['path']).parents if p != Path('.'))
+                namespace_paths.update(str(p) for p in PurePosixPath(op['path']).parents if p != PurePosixPath('.'))
+    pending_move_sources = set()
     for number in reversed(range(len(records))):
         record = records[number]
         ops = record['plan']['operations']
         if record['status'] == 'recovered':
+            for index in record['restored']:
+                owner = c._move_owner(record, index)
+                source = ops[index]['path']
+                # Earlier completed recovery may have moved, removed or rewritten
+                # the source after this undo. Its terminal constraint takes over.
+                if owner is not None and first_reverted_write[source] == number:
+                    expected = ops[index]['before_sha256'], ops[index]['mode']
+                    if view.get(source) != expected or view.identities.get(source) != owner:
+                        pending_move_sources.add((source, owner, expected))
             steps.append({'journal': number, 'path': record['journal_path'],
                           'status': 'skip_recovered', 'operations': [],
                           'owned_directories_cleanup_if_empty': [], 'owned_temporary_copies': []})
             continue
         eligible = record['completed'] + ([] if record['intent'] is None else [record['intent']])
-        states = [view.state(op, c._owner(record, i)) for i, op in enumerate(ops)]
+        states = [view.state(op, c._owner(record, i), c._move_owner(record, i)) for i, op in enumerate(ops)]
         for i, state in enumerate(states):
             if (i not in eligible or i in record['restored']) and state not in ('before', 'both'):
                 raise ValueError('unstarted/restored session operation changed')
             if terminal and record['status'] == 'applied' and i in record['completed'] and i not in record['restored'] and state not in ('after', 'both'):
                 raise ValueError('applied session terminal state drift')
+        if pending_move_sources and record['status'] == 'recovering':
+            # The first unrecorded undo can have finished on disk before the
+            # journal update. Only a move observed before, with its bound inode
+            # now at the source and no destination, proves that transfer.
+            index = next((i for i in reversed(eligible) if i not in record['restored']), None)
+            if index is not None and states[index] == 'before' and c._kind(ops[index]) == 'move':
+                op = ops[index]
+                if view.live_paths.get(op['path']) == op['path']:
+                    owner = c._move_owner(record, index)
+                    pending_move_sources.discard((op['destination'], owner, (op['before_sha256'], op['mode'])))
         replacements = {op['path']: i for i, op in enumerate(ops) if c._kind(op) == 'replace'}
         changed = {op['path'] for op in ops if c._kind(op) in {'move', 'replace'}}
         for op in ops:
@@ -295,7 +333,7 @@ def _simulate(root, records, config, *, terminal=False):
                 if kind != 'snapshot':
                     if kind == 'move' and states[i] == 'after':
                         # _move links into an existing parent; it never creates one.
-                        if any(str(p) in view.values for p in Path(op['path']).parents):
+                        if any(str(p) in view.values for p in PurePosixPath(op['path']).parents):
                             raise ValueError('session move source parent is unavailable')
                         with c._parent(root, op['path']):
                             pass
@@ -306,15 +344,19 @@ def _simulate(root, records, config, *, terminal=False):
                         # matching bytes on a replacement inode must still fail.
                         identity = view.identities.get(op['destination'])
                         view.identities.pop(op['path'], None)
+                        view.live_paths.pop(op['path'], None)
                         if identity is not None:
                             view.identities[op['path']] = identity
+                            view.live_paths[op['path']] = view.live_paths[op['destination']]
                     else:
                         # Atomic replacement creates a new inode; its identity
                         # cannot be predicted by a read-only simulation.
                         view.identities.pop(op['path'], None)
+                        view.live_paths.pop(op['path'], None)
                 if kind != 'replace':
                     view.set_file(op['destination'], None)
                     view.identities.pop(op['destination'], None)
+                    view.live_paths.pop(op['destination'], None)
             changes.append({'operation': i, 'path': op['path'], 'kind': kind,
                             'destination': op.get('destination'), 'observed': states[i],
                             'expected_sha256': op['before_sha256'] if kind != 'snapshot' else None})
@@ -327,10 +369,12 @@ def _simulate(root, records, config, *, terminal=False):
                       'status': 'skip_recovered' if record['status'] == 'recovered' else 'recover',
                       'operations': changes, 'owned_directories_cleanup_if_empty': retained_dirs,
                       'owned_temporary_copies': [o['temp'] for o in record.get('created_files', [])]})
+    if pending_move_sources:
+        raise ValueError('recovered session move ownership changed')
     for rel, value in baseline.items():
         # A verified original file precludes descendants, including on reruns
         # where walking through that regular file would correctly return ENOTDIR.
-        if value is None and any(baseline.get(str(p)) is not None for p in Path(rel).parents):
+        if value is None and any(baseline.get(str(p)) is not None for p in PurePosixPath(rel).parents):
             continue
         if view.get(rel) != value:
             raise ValueError('session baseline/current state drift')
@@ -469,7 +513,8 @@ def _operation_files(root, config, plan, record=None, backups=None):
                      if kind == 'replace' else before)
             before_bytes, after_bytes = len(before), len(after)
         try:
-            state = c._state(root, op, config, c._owner(record, index) if record else None)
+            state = c._state(root, op, config, c._owner(record, index) if record else None,
+                             c._move_owner(record, index) if record else None)
             current = 'matches_' + state
         except (OSError, ValueError):
             # A later authorized batch can cause this difference as well.
@@ -718,7 +763,7 @@ def history(root, config, records_dirs, *, max_files=MAX_RECORDS, max_bytes=MAX_
                         pending.append(path)
                     elif stat.S_ISREG(st.st_mode) and name.endswith('.json'):
                         try:
-                            data, sha, _ = _load(root, path, budget)
+                            data, sha, _ = _load(root, path, budget, private=True)
                         except (ValueError, OSError):
                             if budget[0] > max_bytes or budget[1] > max_files:
                                 raise ValueError('history material budget exceeded')

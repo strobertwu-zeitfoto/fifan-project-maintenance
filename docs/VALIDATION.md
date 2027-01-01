@@ -1,5 +1,9 @@
 # 验证与限制 / Validation and limitations
 
+## 1.8.0 发布前验证
+
+Python 3.13.17 三机隔离验证的范围、结果与旧日志恢复限制见[工程计划](ENGINEERING_PLAN.md)。以下为历史版本记录。
+
 ## 1.5.0 验证（2026-11-14）
 
 Apple Silicon macOS、Python 3.12.16、固定依赖，维护功能完整回归 **1104 passed / 105.62s**。验证仅使用临时合成工程，覆盖分批/续办/漂移、原生归档/恢复、生成物隔离/恢复/purge、联合预演和字面 advisory。独立静态复核最终为限定 NoMustfix；运行包48个Python模块与已测源码、wheel及独立环境一致。

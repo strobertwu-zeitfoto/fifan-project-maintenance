@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+from .platform_io import os
 from pathlib import Path
 import re
 import time
 
 from .models import Context
-from .project import fingerprint, project_root, relative_parts
+from .project import fingerprint, project_root, relative_parts, require_external
 from .selection import SelectionError, select_bytes
 
 MAX_ITEMS = 100
@@ -43,10 +44,15 @@ class _Reader:
             if not isinstance(value, str) or not Path(value).is_absolute():
                 raise SelectionError('EXTERNAL_ROOT_NOT_ALLOWED')
             declared = Path(value).absolute()
+            if os.name == "nt":
+                os.validate_path(declared)
             if any(path.is_symlink() for path in (declared, *declared.parents)) or not declared.is_dir():
                 raise SelectionError('EXTERNAL_ROOT_NOT_ALLOWED')
-            resolved = declared.resolve(strict=True)
-            if resolved.is_relative_to(root) or root.is_relative_to(resolved):
+            resolved = declared if os.name == "nt" else declared.resolve(strict=True)
+            try:
+                require_external(root, resolved)
+                require_external(resolved, root)
+            except ValueError:
                 # The project already has an implicit root. Its descendants
                 # must retain project scope, and its parents cannot grant broad
                 # new access merely by being declared as an external root.

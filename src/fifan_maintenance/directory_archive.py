@@ -9,17 +9,17 @@ from __future__ import annotations
 from contextlib import ExitStack, contextmanager
 import copy
 import hashlib
-import os
 import json
 import selectors
 import time
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import shutil
 import shlex
 import stat
 import subprocess
 import uuid
 
+from .platform_io import os
 from . import directory_common as common
 
 DirectoryError = common.DirectoryError
@@ -176,11 +176,11 @@ def _reserve_rounds(profile, batches):
 
 
 def _open_handles(profile, root, rel):
-    executable = shutil.which('lsof')
+    executable = shutil.which('lsof') if os.name != 'nt' else None
     required = profile.data['archive']['require_no_open_handles']
     if executable is None:
         if required:
-            raise DirectoryError('OPEN_HANDLES_CHECK_UNAVAILABLE', 'lsof is unavailable')
+            raise DirectoryError('OPEN_HANDLES_CHECK_UNAVAILABLE', 'recursive open-handle sampling is unavailable')
         return {'status': 'Unknown', 'reason_code': 'OPEN_HANDLES_CHECK_UNAVAILABLE', 'guarantee': 'sampling_only'}
     # PATH selects a tool, not permission to execute inspected material. Resolve
     # ordinary external tool symlinks once, and execute that canonical target.
@@ -257,15 +257,21 @@ def _request(profile, request):
 def _locator_text(operation, batch, archive, journal, project_root):
     # The caller's profile file location is not part of the profile contract;
     # never guess it or silently create a second project configuration.
+    def quote(value):
+        if os.name == 'nt':
+            return "'" + str(value).replace("'", "''") + "'"
+        return shlex.quote(str(value))
+
+    shell = ' (PowerShell)' if os.name == 'nt' else ''
     return ('# Archived directory\n\nThis is a locator, not the original payload.\n'
             'Original scripts require an explicit restore before replay; their runtime was not tested.\n\n' +
             'Operation: ' + operation + '\nOriginal: ' + batch['source'] + '\nArchive: ' + str(archive / batch['destination']) +
             '\nManifest SHA256: ' + common.digest(batch['manifest']) + '\nJournal: ' + str(journal) +
-            '\nRecovery command templates (replace DIRECTORY_PROFILE_JSON with the original authorized profile file):\n'
-            'fifan-maintain directory restore-preview --project ' + shlex.quote(str(project_root)) + ' --profile DIRECTORY_PROFILE_JSON --journal ' + shlex.quote(str(journal)) +
-            ' --archive-root ' + shlex.quote(str(archive)) + ' --plan ' + shlex.quote(str(journal.with_suffix('.restore-plan.json'))) + '\n'
-            'fifan-maintain directory restore --project ' + shlex.quote(str(project_root)) + ' --profile DIRECTORY_PROFILE_JSON --plan ' + shlex.quote(str(journal.with_suffix('.restore-plan.json'))) +
-            ' --archive-root ' + shlex.quote(str(archive)) + ' --records-dir ' + shlex.quote(str(journal.parent)) + '\n')
+            '\nRecovery command templates' + shell + ' (replace DIRECTORY_PROFILE_JSON with the original authorized profile file):\n'
+            'fifan-maintain directory restore-preview --project ' + quote(project_root) + ' --profile DIRECTORY_PROFILE_JSON --journal ' + quote(journal) +
+            ' --archive-root ' + quote(archive) + ' --plan ' + quote(journal.with_suffix('.restore-plan.json')) + '\n'
+            'fifan-maintain directory restore --project ' + quote(project_root) + ' --profile DIRECTORY_PROFILE_JSON --plan ' + quote(journal.with_suffix('.restore-plan.json')) +
+            ' --archive-root ' + quote(archive) + ' --records-dir ' + quote(journal.parent) + '\n')
 
 
 def archive_preview(profile, request, archive_root, records_dir):
@@ -349,7 +355,7 @@ def _validate_manifest(profile, batch):
         seen.add(path)
         seen_keys.add(common.path_key(path))
     by_path = {e['path']: e for e in manifest['entries']}
-    if '.' not in by_path or by_path['.']['kind'] != 'directory' or any(str(Path(path).parent) not in by_path or by_path[str(Path(path).parent)]['kind'] != 'directory' for path in seen if path != '.'):
+    if '.' not in by_path or by_path['.']['kind'] != 'directory' or any(str(PurePosixPath(path).parent) not in by_path or by_path[str(PurePosixPath(path).parent)]['kind'] != 'directory' for path in seen if path != '.'):
         raise DirectoryError('ARTIFACT_INVALID', 'manifest hierarchy is invalid')
     if (files, len(seen) - files, total) != (manifest['file_count'], manifest['directory_count'], manifest['file_bytes']):
         raise DirectoryError('ARTIFACT_INVALID', 'manifest totals mismatch')

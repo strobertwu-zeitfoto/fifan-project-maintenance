@@ -5,11 +5,11 @@ not content conservation, exclusive attribution or a physical-space estimate.
 """
 from __future__ import annotations
 
-import os
 import stat
 import time
 from datetime import datetime, timezone
 
+from .platform_io import os
 from . import directory_common as dc
 
 DOMAINS = ('project_payload', 'archive_payload', 'records')

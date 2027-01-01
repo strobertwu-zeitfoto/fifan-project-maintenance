@@ -10,7 +10,7 @@ def sensitive_key(key):
 
 def redact_text(value):
     value = re.sub(r"(?i)(https?://)[^/@\s]+:[^/@\s]+@", r"\1[REDACTED]@", value)
-    return re.sub(r"(?i)((?:token|api_key|password|secret)=)[^&\s]+", r"\1[REDACTED]", value)
+    return re.sub(r"(?i)((?:token|api[_.-]?key|password|secret|credential)=)[^&\s]+", r"\1[REDACTED]", value)
 
 
 def redacted(value):

@@ -10,7 +10,7 @@ Let AI read less unrelated material and focus on development.
 
 [简体中文](README.md) · English · [www.fifanlabs.com](https://www.fifanlabs.com)
 
-The source tree contains the **1.7.0** release candidate. [Changelog](docs/CHANGELOG.md)
+The **1.8.0** source candidate includes [native Windows support and limitations](docs/WINDOWS.md). The older 1.6.0 downloads below do not include it. [Changelog](docs/CHANGELOG.md)
 
 ## Download 1.6.0
 
@@ -23,7 +23,7 @@ The source tree contains the **1.7.0** release candidate. [Changelog](docs/CHANG
 
 **[Installation](INSTALL.md#english-quick-start)** · [Release notes](https://github.com/strobertwu-zeitfoto/fifan-project-maintenance/releases/tag/v1.6.0) · [Latest release](https://github.com/strobertwu-zeitfoto/fifan-project-maintenance/releases/latest)
 
-Recommended: macOS and Python 3.12. This is a local command-line toolkit; an Agent with local execution can install and operate it. See [validation scope](docs/VALIDATION.md).
+Use Python 3.13.17 in a separate virtual environment. This is a local command-line toolkit; an Agent with local execution can install and operate it. See [validation scope](docs/VALIDATION.md).
 
 ## What does this do for me?
 
@@ -87,7 +87,7 @@ flowchart TB
 
     U --> A
 
-    subgraph LOCAL["Local automation layer · Python 3.12 by default"]
+    subgraph LOCAL["Local automation layer · Python 3.13.17 by default"]
         CLI["Unified CLI entry point<br/>fifan-maintain"]
 
         CHECK["Mechanical checks<br/>Documents, links, configuration, dependencies, assets, etc."]
@@ -205,11 +205,12 @@ Active text reduction, archive growth, and external records are measured separat
 
 ### Installation
 
-Python3.12 is recommended. From the repository directory:
+Python 3.13.17 is recommended. From the repository directory:
 
 ```bash
-python3.12 -m venv .venv
-.venv/bin/python -m pip install .
+python3.13 -m venv .venv313
+.venv313/bin/python -V
+.venv313/bin/python -m pip install .
 ./bin/fifan-maintain --version
 ```
 
@@ -233,7 +234,7 @@ Installation may require network access; project checks run offline. The tool do
 
 ### Platform and safety
 
-- Python3.9 minimum; Python3.12 recommended/default. Validated on Intel macOS with3.9.6,3.12.14, and3.15.2.
+- Python3.9 minimum; Python 3.13.17 recommended. Validated on Intel macOS with3.9.6,3.12.14, and3.15.2.
 - Some controlled operations use macOS-specific APIs. Version 1.5.0 has synthetic regression evidence on Apple Silicon/Python 3.12 (see Validation); Windows, Linux, free-threaded Python and real business-project acceptance remain unvalidated.
 - Inspection is read-only by default. Changes, archiving, and cleanup require explicit scope and authorization. Permanent deletion is irreversible.
 - Directory descriptors, fingerprints, and cooperative locks do not prevent every concurrent external write; pause other editors during changes.

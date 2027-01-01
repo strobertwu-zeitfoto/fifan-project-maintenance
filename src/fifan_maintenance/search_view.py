@@ -9,18 +9,18 @@ import base64
 import copy
 import hashlib
 import json
-import os
 import selectors
 import shutil
 import stat
 import subprocess
 import time
 import uuid
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from . import changes as c
 from . import directory_common as dc
 from .jsonc_edit import merge_settings
+from .platform_io import os
 
 BEGIN = '# BEGIN FIFAN DIRECTORY SEARCH'
 END = '# END FIFAN DIRECTORY SEARCH'
@@ -119,7 +119,7 @@ def _validate_observed_spelling(profile, rel):
     # Darwin F_GETPATH may return a different valid hard-link name for a file
     # descriptor. Validate the parent normally, then prove this exact basename
     # exists in that pinned directory; inode equality alone never grants a name.
-    parent = str(Path(rel).parent)
+    parent = str(PurePosixPath(rel).parent)
     dc.validate_path_spelling(profile.root, parent)
     with dc.parent_fd(profile.root, rel) as (fd, name):
         expected = os.stat(name, dir_fd=fd, follow_symlinks=False)
@@ -157,11 +157,28 @@ def _observe(profile, rel):
             before = os.stat(name, dir_fd=fd, follow_symlinks=False)
             if not stat.S_ISREG(before.st_mode):
                 _fail('UNSUPPORTED_ENTRY')
+            mode = stat.S_IMODE(before.st_mode)
+            if os.name == 'nt':
+                from .file_xattrs import _windows_metadata
+                source = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+                try:
+                    if _identity(os.fstat(source)) != _identity(before):
+                        _fail('SOURCE_CHANGED')
+                    _windows_metadata(source)
+                    if mode == 0o666:
+                        try:
+                            os.require_private(source, False)
+                        except ValueError:
+                            pass  # An ordinary ACL is compared before replacement.
+                        else:
+                            mode = 0o600
+                finally:
+                    os.close(source)
             data = dc.read_file(profile.root, rel, CONFIG_LIMIT)
             after = os.stat(name, dir_fd=fd, follow_symlinks=False)
             if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_mode) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_mode):
                 _fail('SOURCE_CHANGED')
-            return _encoded(data, stat.S_IMODE(after.st_mode), _identity(after))
+            return _encoded(data, mode, _identity(after))
     except FileNotFoundError:
         # Missing parent is allowed only after checking every existing ancestor.
         if not c._missing(profile.root, rel):
@@ -265,6 +282,8 @@ def _files(profile):
             after = _settings(data if before else b'{}\n', targets)
         if len(after) > CONFIG_LIMIT:
             _fail('BUDGET_EXCEEDED')
+        if os.name == 'nt' and before is not None and before['mode'] == 0o444 and data != after:
+            _fail('PROTECTED_PATH')
         result.append({'path': rel, 'before': before,
                        'after': _encoded(after, before['mode'] if before else 0o600),
                        'changed': before is None or data != after})
@@ -325,35 +344,44 @@ def _critical(profile, paths):
     return result
 
 
-def _rg(profile):
-    executable = shutil.which('rg')
-    if executable is None:
-        _fail('ENGINE_UNAVAILABLE')
-    try:
-        executable = dc.canonical_destination(Path(executable).resolve(strict=True))
-    except (OSError, ValueError) as error:
-        raise dc.DirectoryError('ENGINE_UNAVAILABLE', 'native search engine unavailable') from error
-    # PATH may contain the inspected project, including through a symlink.
-    # Selecting a tool is never permission to execute project-owned material.
-    if executable.is_relative_to(profile.root):
-        _fail('ENGINE_UNAVAILABLE')
-    seconds = _budget(profile, 'max_seconds', 60)
-    deadline = time.monotonic() + seconds
-    try:
-        version = subprocess.run([executable, '--version'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                 timeout=min(seconds, 5), check=False)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise dc.DirectoryError('ENGINE_UNAVAILABLE', 'native search engine unavailable') from exc
-    if version.returncode or len(version.stdout) > 16384:
-        _fail('ENGINE_UNAVAILABLE')
-    engine = version.stdout.splitlines()[0].decode('ascii', errors='replace')
-    limit = _budget(profile, 'max_entries', 200000)
-    byte_limit = _budget(profile, 'max_artifact_bytes', 32 * 1024 * 1024)
-    process = subprocess.Popen([executable, '--files', '--no-config', '-0'], cwd=profile.root,
-                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    selector = selectors.DefaultSelector()
-    paths, pending, total, stderr, entries = set(), b'', 0, 0, 0
-    try:
+def _windows_pipe_chunks(process, deadline):
+    # Windows selectors accept sockets only. Peek at both anonymous pipes
+    # before reading, so a silent child or a full stderr cannot block stdout.
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    peek = ctypes.WinDLL('kernel32', use_last_error=True).PeekNamedPipe
+    peek.argtypes = (wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+                     wintypes.LPDWORD, wintypes.LPDWORD, wintypes.LPDWORD)
+    peek.restype = wintypes.BOOL
+    pipes = {stream: msvcrt.get_osfhandle(stream.fileno())
+             for stream in (process.stdout, process.stderr)}
+    while pipes:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _fail('ENGINE_TIMEOUT')
+        progress = False
+        for stream, handle in tuple(pipes.items()):
+            available = wintypes.DWORD()
+            if not peek(handle, None, 0, None, ctypes.byref(available), None):
+                code = ctypes.get_last_error()
+                if code not in (109, 232):  # ERROR_BROKEN_PIPE / ERROR_NO_DATA
+                    raise ctypes.WinError(code)
+                del pipes[stream]
+            elif available.value:
+                chunk = os.read(stream.fileno(), min(65536, available.value))
+                if not chunk:
+                    del pipes[stream]
+                else:
+                    progress = True
+                    yield stream, chunk
+        if pipes and not progress:
+            time.sleep(min(0.01, remaining))
+
+
+def _posix_pipe_chunks(process, deadline):
+    with selectors.DefaultSelector() as selector:
         for stream in (process.stdout, process.stderr):
             os.set_blocking(stream.fileno(), False)
             selector.register(stream, selectors.EVENT_READ)
@@ -363,46 +391,101 @@ def _rg(profile):
                 _fail('ENGINE_TIMEOUT')
             for key, _ in selector.select(min(remaining, 0.1)):
                 chunk = os.read(key.fileobj.fileno(), 65536)
-                if not chunk:
+                if chunk:
+                    yield key.fileobj, chunk
+                else:
                     selector.unregister(key.fileobj)
-                    continue
-                total += len(chunk)
-                if total > byte_limit:
+
+
+def _rg(profile):
+    windows = os.name == 'nt'
+    try:
+        if windows:
+            from .process import trusted_executable
+            executable = trusted_executable('rg', profile.root)
+        else:
+            executable = shutil.which('rg')
+            if executable is None:
+                _fail('ENGINE_UNAVAILABLE')
+        executable = dc.canonical_destination(Path(executable).resolve(strict=True))
+    except (OSError, ValueError, dc.DirectoryError) as error:
+        raise dc.DirectoryError('ENGINE_UNAVAILABLE', 'native search engine unavailable') from error
+    # PATH may contain the inspected project, including through a symlink.
+    # Selecting a tool is never permission to execute project-owned material.
+    if executable.is_relative_to(profile.root):
+        _fail('ENGINE_UNAVAILABLE')
+    seconds = _budget(profile, 'max_seconds', 60)
+    deadline = time.monotonic() + seconds
+    try:
+        if windows:
+            from .process import run_bounded
+            version = run_bounded([str(executable), '--version'], input=b'', timeout=min(seconds, 5),
+                                  output_limit=16384)
+        else:
+            version = subprocess.run([executable, '--version'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                     timeout=min(seconds, 5), check=False)
+    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+        raise dc.DirectoryError('ENGINE_UNAVAILABLE', 'native search engine unavailable') from exc
+    if version.returncode or not version.stdout.splitlines() or len(version.stdout) > 16384:
+        _fail('ENGINE_UNAVAILABLE')
+    engine = version.stdout.splitlines()[0].decode('ascii', errors='replace')
+    limit = _budget(profile, 'max_entries', 200000)
+    byte_limit = _budget(profile, 'max_artifact_bytes', 32 * 1024 * 1024)
+    args = ['rg', '--files', '--no-config', '-0']
+    command = [str(executable), *args[1:]]
+    if windows:
+        from .win_process import WinProcess
+        process = WinProcess(command, cwd=profile.root)
+    else:
+        process = subprocess.Popen(command, cwd=profile.root, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    paths, pending, total, stderr, entries = set(), b'', 0, 0, 0
+    try:
+        if windows:
+            process.stdin.close()
+        chunks = _windows_pipe_chunks if windows else _posix_pipe_chunks
+        for stream, chunk in chunks(process, deadline):
+            total += len(chunk)
+            if total > byte_limit:
+                _fail('BUDGET_EXCEEDED')
+            if stream is process.stderr:
+                stderr += len(chunk)
+                continue
+            parts = (pending + chunk).split(b'\0')
+            pending = parts.pop()
+            for raw in parts:
+                entries += 1
+                if entries > limit:
                     _fail('BUDGET_EXCEEDED')
-                if key.fileobj is process.stderr:
-                    stderr += len(chunk)
-                    continue
-                parts = (pending + chunk).split(b'\0')
-                pending = parts.pop()
-                for raw in parts:
-                    entries += 1
-                    if entries > limit:
-                        _fail('BUDGET_EXCEEDED')
-                    rel = os.fsdecode(raw)
-                    if rel.startswith('./'):
-                        rel = rel[2:]
-                    dc.relative(rel)
-                    paths.add(rel)
-                    if len(paths) > limit:
-                        _fail('BUDGET_EXCEEDED')
-                if len(pending) > 65536:
-                    _fail('BUDGET_EXCEEDED')
+                rel = os.fsdecode(raw)
+                if windows:
+                    rel = rel.replace('\\', '/')
+                if rel.startswith('./'):
+                    rel = rel[2:]
+                dc.relative(rel)
+                paths.add(rel)
+            if len(pending) > 65536:
+                _fail('BUDGET_EXCEEDED')
         rc = process.wait(timeout=max(0.01, deadline - time.monotonic()))
         if pending or stderr or rc not in (0, 1) or rc == 1 and paths:
             _fail('ENGINE_INCOMPLETE')
-        return paths, {'status': 'Passed', 'engine': engine, 'argv': ['rg', '--files', '--no-config', '-0'],
+        return paths, {'status': 'Passed', 'engine': engine, 'argv': args,
                        'scope': '.', 'returncode': rc, 'visible_files': len(paths),
                        'list_sha256': dc.digest(sorted(paths)), 'stream_bytes': total,
                        'limits': {'max_entries': limit, 'max_seconds': seconds, 'max_stream_bytes': byte_limit}}
     except subprocess.TimeoutExpired as exc:
         raise dc.DirectoryError('ENGINE_TIMEOUT', 'native search engine timed out') from exc
     finally:
-        if process.poll() is None:
-            process.kill()
-        process.wait()
-        selector.close()
-        process.stdout.close()
-        process.stderr.close()
+        try:
+            if windows:
+                process.stop()
+            elif process.poll() is None:
+                process.kill()
+            process.wait()
+        finally:
+            if windows:
+                process.close()
+            process.stdout.close()
+            process.stderr.close()
 
 
 def _validation(profile, before, after):
@@ -568,37 +651,82 @@ def _ensure_parent(profile, journal, rel):
     _save(profile, journal)
 
 
+def _windows_candidate_permissions(fd, name, expected, candidate, mode):
+    from .file_xattrs import copy_xattrs
+
+    os.fchmod(candidate, mode)
+    if expected is None:
+        return
+    source = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+    try:
+        if not _same(os.fstat(source), expected['owner']):
+            _fail('OWNERSHIP_CHANGED')
+        copy_xattrs(source, candidate, CONFIG_LIMIT)
+    finally:
+        os.close(source)
+
+
+def _discard_windows_candidate(profile, temp, owner, data):
+    observed = _observe(profile, temp)
+    if observed is None:
+        return
+    if observed['owner'] != owner or _decode(observed) != data:
+        _fail('OWNERSHIP_CHANGED')
+    _unlink_owned(profile, temp, observed)
+
+
 def _publish(profile, journal, index, direction):
     item, entry = journal['plan']['files'][index], journal['entries'][index]
     expected = item['before'] if direction == 'apply' else _owned_expected(item['after'], entry['after_owner'])
     desired = item['after'] if direction == 'apply' else item['before']
     _match(profile, item['path'], expected)
+    windows = os.name == 'nt'
+    if windows and (desired['mode'] == 0o444 or expected is not None and expected['mode'] == 0o444):
+        _fail('PROTECTED_PATH')
+    data = _decode(desired)
     _ensure_parent(profile, journal, item['path'])
-    temp = str(Path(item['path']).parent / ('.fifan-search-' + journal['operation_id'] + '-' + str(index) + '-' + direction + '-' + uuid.uuid4().hex + '.tmp'))
+    target = PurePosixPath(item['path'])
+    temp = str(target.parent / ('.fifan-search-' + journal['operation_id'] + '-' + str(index) + '-' + direction + '-' + uuid.uuid4().hex + '.tmp'))
     pending = {'index': index, 'direction': direction, 'temp': temp, 'owner': None}
     journal['pending'] = pending
     _save(profile, journal)
     with c._parent(profile.root, temp) as (fd, name):
         f = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, desired['mode'], dir_fd=fd)
+        owner = None
+        view = memoryview(data)
         try:
-            data = _decode(desired)
-            view = memoryview(data)
-            while view:
-                written = os.write(f, view)
-                if written <= 0:
-                    raise OSError('short configuration write')
-                view = view[written:]
-            os.fchmod(f, desired['mode'])
-            os.fsync(f)
-            pending['owner'] = _identity(os.fstat(f))
-        finally:
-            os.close(f)
-        os.fsync(fd)
+            try:
+                if windows:
+                    owner = _identity(os.fstat(f))
+                    # Inherited permissions can be broader than the original.
+                    # Check the empty candidate before any bytes reach disk.
+                    _windows_candidate_permissions(fd, target.name, expected, f, desired['mode'])
+                while view:
+                    written = os.write(f, view)
+                    if written <= 0:
+                        raise OSError('short configuration write')
+                    view = view[written:]
+                if windows:
+                    _windows_candidate_permissions(fd, target.name, expected, f, desired['mode'])
+                else:
+                    os.fchmod(f, desired['mode'])
+                os.fsync(f)
+                pending['owner'] = _identity(os.fstat(f))
+            finally:
+                os.close(f)
+            os.fsync(fd)
+        except BaseException as error:
+            if owner is not None:
+                try:
+                    _discard_windows_candidate(profile, temp, owner, data[:len(data) - len(view)])
+                except (OSError, ValueError) as cleanup_error:
+                    raise error from cleanup_error
+            raise
     _save(profile, journal)
     _match(profile, item['path'], expected)
     _match(profile, temp, _owned_expected(desired, pending['owner']))
     with c._parent(profile.root, item['path']) as (fd, name):
-        temp_name = Path(temp).name
+        temp_name = PurePosixPath(temp).name
         if expected is None:
             os.link(temp_name, name, src_dir_fd=fd, dst_dir_fd=fd, follow_symlinks=False)
         else:
@@ -657,12 +785,12 @@ def _reconcile(profile, journal):
         else:
             _match(profile, item['path'], previous)
         temp = pending.get('temp')
-        parent = str(Path(item['path']).parent)
+        parent = str(PurePosixPath(item['path']).parent)
         prefix = '.fifan-search-' + journal['operation_id'] + '-' + str(index) + '-' + direction + '-'
-        if (not isinstance(temp, str) or str(Path(temp).parent) != parent
-                or not Path(temp).name.startswith(prefix) or not Path(temp).name.endswith('.tmp')
-                or len(Path(temp).name) != len(prefix) + 32 + len('.tmp')
-                or any(ch not in '0123456789abcdef' for ch in Path(temp).name[len(prefix):-4])):
+        if (not isinstance(temp, str) or str(PurePosixPath(temp).parent) != parent
+                or not PurePosixPath(temp).name.startswith(prefix) or not PurePosixPath(temp).name.endswith('.tmp')
+                or len(PurePosixPath(temp).name) != len(prefix) + 32 + len('.tmp')
+                or any(ch not in '0123456789abcdef' for ch in PurePosixPath(temp).name[len(prefix):-4])):
             _fail('BAD_JOURNAL')
         if pending.get('owner') is None and _observe(profile, temp) is not None:
             _fail('INTERRUPTED_AMBIGUOUS')

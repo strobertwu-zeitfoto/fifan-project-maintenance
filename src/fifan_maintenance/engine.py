@@ -12,21 +12,21 @@ from pathlib import Path
 from . import __version__
 from .inventory import collect, file_coverage
 from .models import Context, Finding, FindingLimit, finding_budget
-from .project import fingerprint, identity, load_config, project_root
+from .project import fingerprint, identity, load_config, pinned_project
 from .worker import MODULES, PAIRED_RESULT_LIMIT
 from .reporting import redacted
 from .process import run_bounded
 
 
 def run(project, *, inventory=False, checks=None, max_seconds=None, files=None, task_profile=None, reference_bodies=None, historical_roots=None, preflight=False, overlay=None):
-    root = project_root(project)
-    config = load_config(root)
-    from .scope import task_config, preflight as preview_scope
-    config = task_config(root, config, files=files, profile=task_profile, reference_bodies=reference_bodies, historical_roots=historical_roots, checks=checks, max_seconds=max_seconds)
-    if preflight:
-        report_binding(root, config, inventory=inventory, checks=checks)
-        return preview_scope(root, config)
-    return run_configured(root, config, inventory=inventory, checks=checks, overlay=overlay)
+    with pinned_project(project) as root:
+        config = load_config(root)
+        from .scope import task_config, preflight as preview_scope
+        config = task_config(root, config, files=files, profile=task_profile, reference_bodies=reference_bodies, historical_roots=historical_roots, checks=checks, max_seconds=max_seconds)
+        if preflight:
+            report_binding(root, config, inventory=inventory, checks=checks)
+            return preview_scope(root, config)
+        return run_configured(root, config, inventory=inventory, checks=checks, overlay=overlay)
 
 
 def report_binding(root, config, *, inventory, checks):
@@ -103,6 +103,8 @@ def run_configured(root, config, *, inventory=False, checks=None, overlay=None, 
     base_payload = json.dumps(worker_input).encode() if not (read_policy or config.get("_task")) else None
     env = {k: v for k, v in os.environ.items() if k in {"PATH", "SYSTEMROOT", "TMPDIR", "TEMP", "LANG", "LC_ALL"}}
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    if os.name == "nt":
+        env["PYTHONUTF8"] = "1"
     queued_results = {}
     task_usage_unknown = False
     for index, name in enumerate(selected):

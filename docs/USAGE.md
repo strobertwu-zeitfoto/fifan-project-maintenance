@@ -9,19 +9,24 @@
 
 1.5.0 新入口和兼容范围见 [升级说明](UPGRADE_1_5.md)：分批引用与续办、动态复核包、明确生成物处置、联合预演、字面保留及绑定影响。详细版本与验收状态见 [版本记录](CHANGELOG.md) 和 [工程计划](ENGINEERING_PLAN.md)。
 
-推荐Python3.12，最低兼容3.9。官网：[www.fifanlabs.com](https://www.fifanlabs.com)。先确认真实项目、适用规则和本轮授权；不要把共同父目录当目标。
+推荐 Python 3.13.17，最低兼容3.9。官网：[www.fifanlabs.com](https://www.fifanlabs.com)。先确认真实项目、适用规则和本轮授权；不要把共同父目录当目标。
 
 ## 安装与入口
 
 在本工具仓库目录执行：
 
 ```bash
-python3.12 -m venv .venv
-.venv/bin/python -m pip install .
+python3.13 -m venv .venv313
+.venv313/bin/python -V
+.venv313/bin/python -m pip install .
 ./bin/fifan-maintain --version
 ```
 
-依赖安装可能需要网络；项目检查离线。bin入口按.venv、.venv315、.venv39选择，始终传-B。需要其他已安装环境时使用FIFAN_MAINTAIN_RUNTIME=312|315|39；目录存在但不可用或进程失败不静默回退。直接调用console脚本时用PYTHONDONTWRITEBYTECODE=1保持同一策略。
+依赖安装可能需要网络；项目检查离线。bin入口按.venv313、.venv、.venv315、.venv39选择，始终传-B。需要其他已安装环境时使用FIFAN_MAINTAIN_RUNTIME=313|312|315|39；目录存在但不可用或进程失败不静默回退。直接调用console脚本时用PYTHONDONTWRITEBYTECODE=1保持同一策略。
+
+与工作流对齐时，用本机登记的 Python 3.13.17 绝对路径替换上例的 `python3.13`，创建前后均用 `-V` 核对。使用独立环境，避免改动工作流的依赖。旧版选择器 `312` 仍指向原有的 `.venv`。选择器只决定目录，实际版本以解释器输出为准。
+
+输入、报告和增量状态文件必须互相独立。用 `history` 时把报告放在记录目录外。单批验证和恢复都使用原日志路径。移动后如文件身份已改变，即便内容相同，也不要把新文件当作原件撤回。旧日志没有移动身份时，已移动的文件不能自动撤回。跨批移动后再替换同一目标会改变文件身份，逆序预演可能阻断。此时保留原件、备份和日志，逐项核实，不改写旧记录。
 
 ## 先只读检查
 
@@ -32,7 +37,7 @@ python3.12 -m venv .venv
 
 --files限定准确来源，不递归；默认check选择关键文档，inventory才做显式全量机械盘点。全量机械读取不等于让Agent全文阅读。不要只凭退出码0宣称健康，查看findings、coverage、截断和Unknown/Not run。
 
-主来源、引用正文和历史元数据可通过工程外task-profile分别授权。示例：[基础profile](../examples/task-profile.example.json)、[独立历史预算](../examples/task-profile-v2.example.json)、[项目配置](../examples/project-config.example.json)。include/exclude不是任意读取授权；保护路径优先，.env、.git、.venv/.venv39/.venv315等受保护。不要修改目标配置来绕过授权。
+主来源、引用正文和历史元数据可通过工程外task-profile分别授权。示例：[基础profile](../examples/task-profile.example.json)、[独立历史预算](../examples/task-profile-v2.example.json)、[项目配置](../examples/project-config.example.json)。include/exclude不是任意读取授权；保护路径优先，.env、.git、.venv/.venv39/.venv313/.venv315等受保护。不要修改目标配置来绕过授权。
 
 ## 大文件按需读
 
